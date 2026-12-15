@@ -271,7 +271,10 @@ class GeminiVisionExtractor(
 
         val dispensedBrandName = obj["dispensedBrandName"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
         val genericComposition = obj["genericComposition"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-        val dosage = obj["dosage"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val rawDosage = obj["dosage"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val dosage = rawDosage.ifBlank {
+            PrescriptionParser.extractDosageSummaryFromComposition(genericComposition)
+        }
 
         val formStr = obj["form"]?.jsonPrimitive?.contentOrNull?.trim()?.uppercase(Locale.US).orEmpty()
         val form = MedicationForm.entries.firstOrNull { it.name == formStr } ?: MedicationForm.TABLET
@@ -454,9 +457,10 @@ class GeminiVisionExtractor(
                - If a single topical product has TWO DIFFERENT schedules for two body areas (e.g., "Apply on Back daily, Face alternate days"), emit TWO distinct medication objects with "bodyAreaOrRoute" set to "Back" (intervalDays: 1) and "Face" (intervalDays: 2).
             5. Cut Strips & Triangulation Rules (when strip photos are attached):
                - Indian pharmacies often cut blister strips, slicing off part of the brand logo. Use the foil backing's printed generic salt composition + mg/% strength + prescription clinical context ("c/o", diagnosis) to accurately identify the medicine!
-               - Exact brand & matching strength -> verificationStatus: "VERIFIED_EXACT".
-               - Pharmacist Brand Substitution (different Indian brand name, e.g. Zerodol-P instead of Acenext-P, or Pan-40 instead of Pantrat, with the EXACT SAME active generic salt(s) and matching strength) -> verificationStatus: "VERIFIED_SUBSTITUTE", set prescribedName to doctor's brand, dispensedBrandName to strip's brand, genericComposition to the active salts, and verificationNote to "Pharmacist brand equivalent (same medicine salt)".
-               - Wrong Strength or Wrong Drug (e.g., Rx says 0.025% or 250 mg, strip says 0.05% or 500 mg, or different active drug) -> verificationStatus: "MISMATCH_ALERT", explain the conflict clearly in verificationNote, AND add to both safetyWarnings and top-level safetyAlerts!
+               - Exact brand & matching strength/concentration -> verificationStatus: "VERIFIED_EXACT".
+               - Always populate "genericComposition" with exact per-salt concentrations from the strip (e.g., "Cefpodoxime Proxetil 200 mg + Potassium Clavulanate 125 mg", "Aceclofenac 100 mg + Paracetamol 325 mg", "Tretinoin 0.025% w/w", "Paracetamol 125 mg/5 ml"). If the prescription omitted strength (e.g., "Tab. ACENEXT-P"), backfill "dosage" from the strip (e.g., "100 mg + 325 mg").
+               - Pharmacist Brand Substitution (different Indian brand name, e.g. Zerodol-P instead of Acenext-P, or Pan-40 instead of Pantrat, with the EXACT SAME active generic salt(s) and matching strength/concentration) -> verificationStatus: "VERIFIED_SUBSTITUTE", set prescribedName to doctor's brand, dispensedBrandName to strip's brand, genericComposition to the active salts with strengths, and verificationNote to "Pharmacist brand equivalent (same medicine salt)".
+               - Wrong Strength, Wrong Concentration, Extra/Missing Salt (FDC mismatch), or Wrong Drug (e.g., Rx says 0.025% or 125 mg/5 ml or 250 mg, strip says 0.05% w/w or 250 mg/5 ml or 500 mg; OR Rx says plain Pantoprazole 40 mg [Pantrat 40] but strip is Pan-D [Pantoprazole + Domperidone] with an extra active salt) -> verificationStatus: "MISMATCH_ALERT", explain the conflict clearly in verificationNote, AND add to both safetyWarnings and top-level safetyAlerts!
             6. Duplicate Active Ingredients (Safety Check):
                - If two or more separate medications share an active salt (e.g., two tablets both containing Paracetamol, Aceclofenac, or Pantoprazole), add a clear patient-safe warning in BOTH top-level "safetyAlerts" AND each affected medication's "safetyWarnings".
             7. Honest Uncertainty Rule:

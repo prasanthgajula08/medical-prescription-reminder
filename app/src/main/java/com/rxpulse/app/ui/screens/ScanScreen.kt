@@ -110,6 +110,7 @@ fun ScanScreen(
     onUpdateDraft: (ParsedPrescriptionDraft) -> Unit,
     onClearDraft: () -> Unit,
     onConfirmSaveDraft: (ParsedPrescriptionDraft) -> Unit,
+    onOpenSettings: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var showPasteDialog by remember { mutableStateOf(false) }
@@ -446,6 +447,51 @@ fun ScanScreen(
             if (!scanError.isNullOrBlank()) {
                 item(key = "review_error") {
                     ErrorBanner(message = scanError)
+                }
+            }
+
+            if (draft.medications.isEmpty() && (!hasGeminiKey || scanEngineMode == ScanEngineMode.ON_DEVICE_ONLY) && draft.imagePath != null) {
+                item(key = "handwritten_ai_callout") {
+                    Card(
+                        shape = MaterialTheme.shapes.large,
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(16.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    Icons.Outlined.AutoAwesome,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                                Text(
+                                    text = "Handwritten prescription detected?",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                            }
+                            Text(
+                                text = "On-device offline OCR reads printed text (medicine strips, pharmacy bills, printed Rx) but cannot read handwritten doctor scripts. Enable Gemini AI Vision in Settings to decode handwritten prescriptions automatically.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.9f)
+                            )
+                            Button(
+                                onClick = onOpenSettings,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Icon(Icons.Outlined.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text("Open AI Vision Settings")
+                            }
+                        }
+                    }
                 }
             }
 

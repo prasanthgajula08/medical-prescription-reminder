@@ -43,8 +43,13 @@ object PrescriptionParser {
 
     private val numberedItemRegex = Regex("""^(?:\d+[.)]\s*|[•\-*]\s+)""")
 
+    private val concentrationSlashRegex = Regex(
+        """\b(\d+(?:\.\d+)?)\s*(mg|mcg|ug|µg|g|gm|iu)\s*/\s*(\d+(?:\.\d+)?)?\s*(ml)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
     private val dosageRegex = Regex(
-        """\b(\d+(?:\.\d+)?(?:\s*/\s*\d+(?:\.\d+)?)?\s*(?:mg|mcg|ug|µg|g|gm|ml|iu|%|units?|puffs?|drops?|tsp|tbsp))\b""",
+        """\b(\d+(?:\.\d+)?\s*(?:mg|mcg|ug|µg|g|gm|iu)\s*/\s*(?:\d+(?:\.\d+)?)?\s*ml\b|\d+(?:\.\d+)?\s*%(?:\s*(?:w/w|w/v|v/v)\b)?|\d+(?:\.\d+)?(?:\s*/\s*\d+(?:\.\d+)?)?\s*(?:mg|mcg|ug|µg|g|gm|ml|iu|units?|puffs?|drops?|tsp|tbsp)\b)""",
         RegexOption.IGNORE_CASE
     )
 
@@ -500,6 +505,21 @@ object PrescriptionParser {
     }
 
     /**
+     * Extracts a clean dosage/concentration summary from a generic composition string when the
+     * doctor's prescription omitted the strength (e.g. "Aceclofenac 100 mg + Paracetamol 325 mg" -> "100 mg + 325 mg").
+     */
+    fun extractDosageSummaryFromComposition(composition: String): String {
+        if (composition.isBlank()) return ""
+        val strengths = extractStrengthValues(composition)
+            .distinctBy { "${it.amount}_${it.unit}" }
+        return when {
+            strengths.isEmpty() -> ""
+            strengths.size == 1 -> strengths.first().rawText
+            else -> strengths.take(3).joinToString(" + ") { it.rawText }
+        }
+    }
+
+    /**
      * Detects duplicate active ingredients across medications and math conflicts between
      * tablet quantities, frequency, interval days, and duration.
      */
@@ -643,13 +663,19 @@ object PrescriptionParser {
         var isExactBrandMatch = false
         var matchedDispensedBrand = ""
         var matchedComposition = ""
+        var compositionMismatchMessage: String? = null
 
         for (seg in sortedSegments) {
             if (matchesBrandName(rxNorm, rxTokens, seg.normalized)) {
                 matchedSegment = seg
                 isExactBrandMatch = true
                 matchedDispensedBrand = extractBrandFromSegment(seg.text, rxEntry) ?: rxName
-                matchedComposition = extractCompositionFromSegment(seg.text, rxEntry)
+                matchedComposition = extractCompositionFromSegment(seg.text, stripSegments, rxEntry)
+                // Also verify that an exact-ish brand match didn't secretly add/drop an active salt (e.g. Pan 40 vs Pan-D)
+                val segEntry = lookupDrugEntryByText(expandStripContext(seg, stripSegments))
+                if (rxEntry != null && segEntry != null && segEntry.canonicalSalts.toSet() != rxEntry.canonicalSalts.toSet()) {
+                    compositionMismatchMessage = buildCompositionMismatchMessage(rxEntry, segEntry, matchedDispensedBrand)
+                }
                 break
             }
         }
@@ -663,12 +689,13 @@ object PrescriptionParser {
                 val segMatchesAllSalts = rxEntry.canonicalSalts.all { salt ->
                     matchesSaltInText(salt, seg.normalized)
                 }
-                // For combo salts vs plain salts, avoid matching a combo strip onto a plain drug unless it truly matches
                 val segEntry = lookupDrugEntryByText(seg.text)
                 val sameSaltSet = segEntry != null &&
                     segEntry.canonicalSalts.toSet() == rxEntry.canonicalSalts.toSet()
 
-                if (segHasOtherBrand != null || (segMatchesAllSalts && (segEntry == null || sameSaltSet))) {
+                if ((segHasOtherBrand != null && (segEntry == null || sameSaltSet)) ||
+                    (segMatchesAllSalts && (segEntry == null || sameSaltSet))
+                ) {
                     matchedSegment = seg
                     isExactBrandMatch = segHasOtherBrand != null &&
                         (normalizeTokenKey(segHasOtherBrand) == normalizeTokenKey(rxName) ||
@@ -677,7 +704,27 @@ object PrescriptionParser {
                         segHasOtherBrand != null -> formatBrandTitle(segHasOtherBrand)
                         else -> extractBrandFromSegment(seg.text, rxEntry) ?: rxName
                     }
-                    matchedComposition = extractCompositionFromSegment(seg.text, rxEntry)
+                    matchedComposition = extractCompositionFromSegment(seg.text, stripSegments, rxEntry)
+                    break
+                }
+            }
+        }
+
+        // Pass 2.5: Fixed-Dose Combination (FDC) / Extra-or-Missing Salt Mismatch Check
+        // Catches e.g. Rx prescribed Pantrat 40 (Pantoprazole only), pharmacy dispensed Pan-D (Pantoprazole + Domperidone)
+        if (matchedSegment == null && rxEntry != null) {
+            for (seg in sortedSegments) {
+                val segEntry = lookupDrugEntryByText(seg.text) ?: continue
+                val rxSalts = rxEntry.canonicalSalts.toSet()
+                val stripSalts = segEntry.canonicalSalts.toSet()
+                val isSupersetOrSubset = rxSalts != stripSalts &&
+                    (stripSalts.containsAll(rxSalts) || rxSalts.containsAll(stripSalts))
+                if (isSupersetOrSubset) {
+                    matchedSegment = seg
+                    isExactBrandMatch = false
+                    matchedDispensedBrand = extractBrandFromSegment(seg.text, segEntry) ?: segEntry.compositionDisplay
+                    matchedComposition = extractCompositionFromSegment(seg.text, stripSegments, segEntry)
+                    compositionMismatchMessage = buildCompositionMismatchMessage(rxEntry, segEntry, matchedDispensedBrand)
                     break
                 }
             }
@@ -692,7 +739,8 @@ object PrescriptionParser {
                         matchedSegment = seg
                         isExactBrandMatch = false
                         matchedDispensedBrand = extractBrandFromSegment(seg.text, null) ?: rxName
-                        matchedComposition = med.genericComposition
+                        matchedComposition = extractCompositionFromSegment(seg.text, stripSegments, null)
+                            .ifBlank { med.genericComposition }
                         break
                     }
                 }
@@ -703,25 +751,25 @@ object PrescriptionParser {
             return med
         }
 
-        // Expand context to the smallest strictly larger containing segment that has strength values
+        // Expand context to the smallest strictly larger containing segment that has strength/composition values
+        val expandedText = expandStripContext(matchedSegment, stripSegments)
         val stripStrengths = extractStrengthValues(matchedSegment.text).ifEmpty {
-            stripSegments
-                .filter { it.text.length > matchedSegment.text.length && it.text.contains(matchedSegment.text) }
-                .sortedBy { it.text.length }
-                .firstNotNullOfOrNull { seg -> extractStrengthValues(seg.text).takeIf { it.isNotEmpty() } }
-                .orEmpty()
+            extractStrengthValues(expandedText)
         }
 
-        val mismatchMessage = checkStrengthConflict(rxStrengths, stripStrengths)
+        val strengthMismatchMessage = checkStrengthConflict(rxStrengths, stripStrengths)
+        val mismatchMessage = compositionMismatchMessage ?: strengthMismatchMessage
         val finalComposition = matchedComposition
+            .ifBlank { extractCompositionFromSegment(expandedText, stripSegments, rxEntry) }
             .ifBlank { med.genericComposition }
             .ifBlank { rxEntry?.compositionDisplay.orEmpty() }
-            .ifBlank { extractCompositionFromSegment(fullStripText, rxEntry) }
+            .ifBlank { extractCompositionFromSegment(fullStripText, stripSegments, rxEntry) }
 
-        val updatedDosage = if (med.dosage.isBlank() && stripStrengths.size == 1) {
-            stripStrengths.first().rawText
-        } else {
-            med.dosage
+        val updatedDosage = when {
+            med.dosage.isNotBlank() -> med.dosage
+            stripStrengths.size == 1 -> stripStrengths.first().rawText
+            stripStrengths.size in 2..3 -> stripStrengths.distinctBy { "${it.amount}_${it.unit}" }.joinToString(" + ") { it.rawText }
+            else -> extractDosageSummaryFromComposition(finalComposition)
         }
 
         return when {
@@ -809,15 +857,80 @@ object PrescriptionParser {
             }
 
             val stripDisplay = sameUnitStrip.joinToString(" / ") { it.rawText }
-            return "Strength mismatch: Prescription says ${rx.rawText}, but strip shows $stripDisplay. Confirm with pharmacist before taking."
+            val label = if (rx.unit == "%" || rx.unit == "mg/ml" || rx.unit == "mcg/ml") {
+                "Concentration mismatch"
+            } else {
+                "Strength mismatch"
+            }
+            return "$label: Prescription says ${rx.rawText}, but strip shows $stripDisplay. Confirm with pharmacist before taking."
         }
         return null
     }
 
+    private fun buildCompositionMismatchMessage(
+        rxEntry: IndianDrugEntry,
+        stripEntry: IndianDrugEntry,
+        dispensedBrand: String
+    ): String {
+        val rxSalts = rxEntry.canonicalSalts.toSet()
+        val stripSalts = stripEntry.canonicalSalts.toSet()
+        val extra = (stripSalts - rxSalts).map { it.replaceFirstChar { c -> c.titlecase(Locale.US) } }
+        val missing = (rxSalts - stripSalts).map { it.replaceFirstChar { c -> c.titlecase(Locale.US) } }
+        return when {
+            extra.isNotEmpty() && missing.isEmpty() ->
+                "Composition mismatch: Rx prescribed ${rxEntry.compositionDisplay} only, but strip ($dispensedBrand) also contains ${extra.joinToString(", ")}. Confirm with pharmacist before taking."
+            missing.isNotEmpty() && extra.isEmpty() ->
+                "Composition mismatch: Rx prescribed ${rxEntry.compositionDisplay}, but strip ($dispensedBrand) is missing ${missing.joinToString(", ")}. Confirm with pharmacist before taking."
+            else ->
+                "Composition mismatch: Rx prescribed ${rxEntry.compositionDisplay}, but strip ($dispensedBrand) contains ${stripEntry.compositionDisplay}. Confirm with pharmacist before taking."
+        }
+    }
+
+    private fun expandStripContext(matchedSegment: StripSegment, stripSegments: List<StripSegment>): String {
+        val directStrengths = extractStrengthValues(matchedSegment.text)
+        val directHasSalt = lookupDrugEntryByText(matchedSegment.text)?.canonicalSalts?.any {
+            matchesSaltInText(it, matchedSegment.normalized)
+        } == true
+        if (directStrengths.isNotEmpty() && directHasSalt) {
+            return matchedSegment.text
+        }
+        val containing = stripSegments
+            .filter { it.text.length > matchedSegment.text.length && it.text.contains(matchedSegment.text) }
+            .sortedBy { it.text.length }
+        return containing.firstOrNull { seg ->
+            val segStrengths = extractStrengthValues(seg.text)
+            val segEntry = lookupDrugEntryByText(seg.text)
+            segStrengths.isNotEmpty() && (segEntry == null || segEntry.canonicalSalts.any { matchesSaltInText(it, seg.normalized) })
+        }?.text
+            ?: containing.firstOrNull { extractStrengthValues(it.text).isNotEmpty() }?.text
+            ?: matchedSegment.text
+    }
+
     private fun extractStrengthValues(text: String): List<StrengthValue> {
         val results = mutableListOf<StrengthValue>()
+        val consumedRanges = mutableListOf<IntRange>()
+
+        // 1. Capture liquid/syrup concentrations first (e.g. "125 mg/5 ml", "250 mg / 5 ml", "100 mcg/ml")
+        for (m in concentrationSlashRegex.findAll(text)) {
+            val rawAmt = m.groupValues[1].toDoubleOrNull() ?: continue
+            val rawUnit = m.groupValues[2].lowercase(Locale.US)
+            val denomMl = m.groupValues[3].toDoubleOrNull()?.takeIf { it > 0.0 } ?: 1.0
+            val (scaledAmt, normUnit) = when (rawUnit) {
+                "g", "gm" -> (rawAmt * 1000.0 / denomMl) to "mg/ml"
+                "ug", "µg" -> (rawAmt / denomMl) to "mcg/ml"
+                "mcg" -> (rawAmt / denomMl) to "mcg/ml"
+                "iu" -> (rawAmt / denomMl) to "iu/ml"
+                else -> (rawAmt / denomMl) to "mg/ml"
+            }
+            results.add(StrengthValue(scaledAmt, normUnit, m.value.trim().replace(Regex("\\s+"), " ")))
+            consumedRanges.add(m.range)
+        }
+
+        // 2. Capture standard strengths & % concentrations (e.g. "0.025% w/w", "500 mg", "40 mg")
         for (m in dosageRegex.findAll(text)) {
+            if (consumedRanges.any { it.first <= m.range.first && m.range.last <= it.last }) continue
             val raw = m.groupValues[1].trim()
+            if (raw.contains("/") && raw.lowercase(Locale.US).contains("ml")) continue
             val numMatch = Regex("""(\d+(?:\.\d+)?)\s*(mg|mcg|ug|µg|g|gm|ml|iu|%)""", RegexOption.IGNORE_CASE).find(raw)
             if (numMatch != null) {
                 val rawAmt = numMatch.groupValues[1].toDoubleOrNull() ?: continue
@@ -827,7 +940,7 @@ object PrescriptionParser {
                     "ug", "µg" -> rawAmt to "mcg"
                     else -> rawAmt to rawUnit
                 }
-                results.add(StrengthValue(normAmt, normUnit, raw))
+                results.add(StrengthValue(normAmt, normUnit, raw.replace(Regex("\\s+"), " ")))
             }
         }
         return results
@@ -837,20 +950,9 @@ object PrescriptionParser {
         val norm = normalizeForSearch(text)
         if (norm.isBlank()) return null
 
-        // Check brand matches first (prefer more specific / longer brand names so "cefpo cv" wins over "cefpo", "acenext-p" wins over "paracetamol")
-        var bestBrandEntry: IndianDrugEntry? = null
-        var bestBrandLen = 0
-        for (entry in indianDrugCatalog) {
-            for (brand in entry.knownBrands) {
-                if (containsPhrase(norm, brand) && brand.length > bestBrandLen) {
-                    bestBrandLen = brand.length
-                    bestBrandEntry = entry
-                }
-            }
-        }
-        if (bestBrandEntry != null) return bestBrandEntry
-
-        // Next check salt keyword matches (prefer entries matching MORE salts, e.g., combo over single)
+        // 1. Check explicit printed salt matches FIRST, preferring entries that match the MOST salts
+        // (so "Aceclofenac 100 mg + Paracetamol 325 mg" resolves to aceclofenac_para, not plain paracetamol,
+        // and "Pantoprazole 40 mg + Domperidone 30 mg" resolves to pantoprazole_dom, not plain pantoprazole!)
         var bestSaltEntry: IndianDrugEntry? = null
         var bestSaltCount = 0
         for (entry in indianDrugCatalog) {
@@ -861,7 +963,28 @@ object PrescriptionParser {
                 }
             }
         }
-        return bestSaltEntry
+        if (bestSaltEntry != null && bestSaltCount >= 2) {
+            return bestSaltEntry
+        }
+
+        // 2. Check brand matches (prefer more salts first, then longer brand name so "cefpo cv" beats "cefpo" and "pan d" beats "pan")
+        var bestBrandEntry: IndianDrugEntry? = null
+        var bestBrandSaltCount = 0
+        var bestBrandLen = 0
+        for (entry in indianDrugCatalog) {
+            for (brand in entry.knownBrands) {
+                if (containsPhrase(norm, brand)) {
+                    val isBetter = entry.canonicalSalts.size > bestBrandSaltCount ||
+                        (entry.canonicalSalts.size == bestBrandSaltCount && brand.length > bestBrandLen)
+                    if (isBetter) {
+                        bestBrandSaltCount = entry.canonicalSalts.size
+                        bestBrandLen = brand.length
+                        bestBrandEntry = entry
+                    }
+                }
+            }
+        }
+        return bestBrandEntry ?: bestSaltEntry
     }
 
     private fun extractBrandFromSegment(segmentText: String, entry: IndianDrugEntry?): String? {
@@ -888,10 +1011,59 @@ object PrescriptionParser {
         return cleaned.takeIf { it.length in 2..32 }
     }
 
-    private fun extractCompositionFromSegment(segmentText: String, entry: IndianDrugEntry?): String {
-        if (entry != null) return entry.compositionDisplay
-        val matchedEntry = lookupDrugEntryByText(segmentText)
-        return matchedEntry?.compositionDisplay.orEmpty()
+    private fun extractCompositionFromSegment(
+        segmentText: String,
+        allSegments: List<StripSegment>,
+        entry: IndianDrugEntry?
+    ): String {
+        val targetEntry = entry ?: lookupDrugEntryByText(segmentText)
+        val candidates = buildList {
+            add(segmentText)
+            allSegments
+                .filter { it.text.length > segmentText.length && it.text.contains(segmentText) }
+                .sortedBy { it.text.length }
+                .take(2)
+                .forEach { add(it.text) }
+        }
+
+        // 1. First look inside the matched segment and its immediate containing block
+        for (candidate in candidates) {
+            findPrintedCompositionLine(candidate, targetEntry)?.let { return it }
+        }
+
+        // 2. If the brand was matched on a front strip / pharmacy bill (no salt printed),
+        // search across ALL strip segments (e.g. back foil photo!) for the matching printed salt + concentration line!
+        if (targetEntry != null) {
+            for (seg in allSegments.sortedBy { it.text.length }) {
+                val matchesAllSalts = targetEntry.canonicalSalts.all { matchesSaltInText(it, seg.normalized) }
+                if (matchesAllSalts) {
+                    findPrintedCompositionLine(seg.text, targetEntry)?.let { return it }
+                }
+            }
+        }
+
+        return targetEntry?.compositionDisplay.orEmpty()
+    }
+
+    private fun findPrintedCompositionLine(text: String, targetEntry: IndianDrugEntry?): String? {
+        val lines = text.lines().map { it.trim() }.filter { it.isNotBlank() }
+        for (line in lines) {
+            val normLine = normalizeForSearch(line)
+            val hasStrength = extractStrengthValues(line).isNotEmpty()
+            val hasSaltWord = targetEntry?.saltKeywords?.any { normLine.contains(it) } == true ||
+                (line.contains("+") && hasStrength)
+            if (hasStrength && hasSaltWord) {
+                val cleaned = line
+                    .replace(Regex("""\b(gastro[- ]resistant|film[- ]coated|sustained[- ]release|extended[- ]release|tablets?|capsules?|syrup|suspension|oral\s*drops?|cream|lotion|ointment|gel|ip|usp|bp)\b""", RegexOption.IGNORE_CASE), "")
+                    .replace(Regex("""\s*\+\s*"""), " + ")
+                    .replace(Regex("""\s+"""), " ")
+                    .trim(' ', '-', '–', ':', ',', '.', ';')
+                if (cleaned.length in 5..110) {
+                    return cleaned
+                }
+            }
+        }
+        return null
     }
 
     private fun inferCanonicalSalts(med: DraftMedication): List<String> {

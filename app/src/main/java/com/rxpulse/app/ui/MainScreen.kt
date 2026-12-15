@@ -329,7 +329,8 @@ fun MainScreen(
                     onShareForPharmacistCheck = onShareForPharmacistCheck,
                     onUpdateDraft = onUpdateDraft,
                     onClearDraft = onClearDraft,
-                    onConfirmSaveDraft = onConfirmSaveDraft
+                    onConfirmSaveDraft = onConfirmSaveDraft,
+                    onOpenSettings = { onSelectTab(MainTab.SETTINGS) }
                 )
 
                 MainTab.MEDS -> PrescriptionsScreen(

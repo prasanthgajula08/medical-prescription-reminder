@@ -241,4 +241,91 @@ class PrescriptionParserTest {
         assertEquals(MealTiming.EMPTY_STOMACH, med.mealTiming)
         assertNull(med.durationDays)
     }
+
+    @Test
+    fun backfillsComboDosageAndExactSaltConcentrationsFromStrip() {
+        val rx = "1. Tab. ACENEXT-P - 1-0-1 After food (10)"
+        val initial = PrescriptionParser.parse(rx)
+        assertEquals("", initial.medications.first().dosage)
+
+        val stripOcr = """
+            ACENEXT-P
+            Aceclofenac 100 mg + Paracetamol 325 mg Tablets IP
+        """.trimIndent()
+
+        val verified = PrescriptionParser.triangulateOfflineWithStripText(
+            draft = initial,
+            stripOcrText = stripOcr,
+            stripFrontPath = "/tmp/acenext.jpg",
+            stripBackPath = null
+        )
+        val med = verified.medications.first()
+        assertEquals(VerificationStatus.VERIFIED_EXACT, med.verificationStatus)
+        assertEquals("100 mg + 325 mg", med.dosage)
+        assertEquals("Aceclofenac 100 mg + Paracetamol 325 mg", med.genericComposition)
+    }
+
+    @Test
+    fun detectsTopicalAndSyrupConcentrationMismatches() {
+        // 1. Topical % concentration mismatch: Rx says 0.025%, tube says 0.05% w/w
+        val topicalRx = PrescriptionParser.parse("TRETIN 0.025% cream E/A ✓ N x 2 months")
+        assertEquals("0.025%", topicalRx.medications.first().dosage)
+
+        val wrongTube = PrescriptionParser.triangulateOfflineWithStripText(
+            draft = topicalRx,
+            stripOcrText = "TRETIN 0.05%\nTretinoin Cream IP 0.05% w/w",
+            stripFrontPath = "/tmp/tretin005.jpg",
+            stripBackPath = null
+        )
+        val wrongTretin = wrongTube.medications.first()
+        assertEquals(VerificationStatus.MISMATCH_ALERT, wrongTretin.verificationStatus)
+        assertTrue(
+            "Expected Concentration mismatch message, got: ${wrongTretin.verificationNote}",
+            wrongTretin.verificationNote.contains("Concentration mismatch", ignoreCase = true)
+        )
+
+        // Matching 0.025% w/w tube should verify cleanly
+        val rightTube = PrescriptionParser.triangulateOfflineWithStripText(
+            draft = topicalRx,
+            stripOcrText = "TRETIN 0.025%\nTretinoin Cream IP 0.025% w/w",
+            stripFrontPath = "/tmp/tretin0025.jpg",
+            stripBackPath = null
+        )
+        assertEquals(VerificationStatus.VERIFIED_EXACT, rightTube.medications.first().verificationStatus)
+        assertTrue(rightTube.medications.first().genericComposition.contains("0.025% w/w", ignoreCase = true))
+
+        // 2. Syrup mg/5 ml concentration mismatch: Rx says 125 mg/5 ml, bottle says 250 mg/5 ml
+        val syrupRx = PrescriptionParser.parse("Syp. Paracetamol 125 mg/5 ml 1-1-1 x 3 days")
+        assertEquals("125 mg/5 ml", syrupRx.medications.first().dosage)
+
+        val wrongSyrup = PrescriptionParser.triangulateOfflineWithStripText(
+            draft = syrupRx,
+            stripOcrText = "Calpol 250\nParacetamol Paediatric Oral Suspension IP 250 mg/5 ml",
+            stripFrontPath = "/tmp/calpol250.jpg",
+            stripBackPath = null
+        )
+        assertEquals(VerificationStatus.MISMATCH_ALERT, wrongSyrup.medications.first().verificationStatus)
+        assertTrue(
+            "Expected Concentration mismatch message, got: ${wrongSyrup.medications.first().verificationNote}",
+            wrongSyrup.medications.first().verificationNote.contains("Concentration mismatch", ignoreCase = true)
+        )
+    }
+
+    @Test
+    fun detectsExtraSaltFixedDoseCombinationMismatch() {
+        // Doctor prescribed plain Pantrat 40 (Pantoprazole only), pharmacy gave PAN-D (Pantoprazole + Domperidone)
+        val rx = PrescriptionParser.parse("T. PANTRAT 40 (5) 1-0-0 Empty stomach")
+        val wrongCombo = PrescriptionParser.triangulateOfflineWithStripText(
+            draft = rx,
+            stripOcrText = "PAN-D\nPantoprazole 40 mg + Domperidone 30 mg Capsules",
+            stripFrontPath = "/tmp/pand.jpg",
+            stripBackPath = null
+        )
+        val med = wrongCombo.medications.first()
+        assertEquals(VerificationStatus.MISMATCH_ALERT, med.verificationStatus)
+        assertTrue(
+            "Expected Domperidone extra salt warning, got: ${med.verificationNote}",
+            med.verificationNote.contains("Domperidone", ignoreCase = true)
+        )
+    }
 }
