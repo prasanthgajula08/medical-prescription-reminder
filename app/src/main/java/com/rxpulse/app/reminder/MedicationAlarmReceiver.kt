@@ -25,7 +25,6 @@ class MedicationAlarmReceiver : BroadcastReceiver() {
         val dosage = med?.dosage ?: intent.getStringExtra(ReminderScheduler.EXTRA_MED_DOSAGE).orEmpty()
         val mealHint = med?.mealTiming?.label ?: intent.getStringExtra(ReminderScheduler.EXTRA_MEAL_HINT).orEmpty()
 
-        // Only notify if the medication still exists & is active
         if (med == null || med.isActive) {
             ReminderScheduler.showReminderNotification(
                 context = context,
@@ -37,11 +36,13 @@ class MedicationAlarmReceiver : BroadcastReceiver() {
                 hour = hour,
                 minute = minute,
                 epochDay = epochDay,
-                snoozeMinutes = snapshot.settings.snoozeMinutes
+                snoozeMinutes = snapshot.settings.snoozeMinutes,
+                genericComposition = med?.genericComposition.orEmpty(),
+                bodyAreaOrRoute = med?.bodyAreaOrRoute.orEmpty(),
+                stripImagePath = med?.stripImagePath
             )
         }
 
-        // Automatically schedule the next occurrence (e.g., tomorrow) for recurring reminders
         if (med != null && med.isActive && !isSnooze) {
             ReminderScheduler.scheduleMedication(context, med)
         }

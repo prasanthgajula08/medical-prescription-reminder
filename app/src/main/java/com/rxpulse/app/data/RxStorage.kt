@@ -11,6 +11,7 @@ import com.rxpulse.app.model.PrescriptionRecord
 import com.rxpulse.app.model.ReminderTime
 import com.rxpulse.app.model.RxDatabaseSnapshot
 import com.rxpulse.app.model.ScheduledDoseItem
+import com.rxpulse.app.model.VerificationStatus
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -87,6 +88,26 @@ class RxStorage(context: Context) {
         }
     }
 
+    fun updateMedicationsAndPrescription(
+        prescription: PrescriptionRecord?,
+        updatedMedications: List<Medication>
+    ): RxDatabaseSnapshot {
+        return updateAndPersist { db ->
+            val byId = updatedMedications.associateBy { it.id }
+            val mergedMeds = db.medications.map { med -> byId[med.id] ?: med }
+            val extraNew = updatedMedications.filter { m -> db.medications.none { it.id == m.id } }
+            val updatedPrescriptions = if (prescription != null) {
+                db.prescriptions.map { rx -> if (rx.id == prescription.id) prescription else rx }
+            } else {
+                db.prescriptions
+            }
+            db.copy(
+                prescriptions = updatedPrescriptions,
+                medications = extraNew + mergedMeds
+            )
+        }
+    }
+
     fun upsertMedication(medication: Medication): RxDatabaseSnapshot {
         return updateAndPersist { db ->
             val existingIndex = db.medications.indexOfFirst { it.id == medication.id }
@@ -126,8 +147,10 @@ class RxStorage(context: Context) {
     fun deletePrescription(prescriptionId: String, alsoDeleteLinkedMeds: Boolean): RxDatabaseSnapshot {
         return updateAndPersist { db ->
             val target = db.prescriptions.firstOrNull { it.id == prescriptionId }
-            target?.imagePath?.let { path ->
-                runCatching { File(path).delete() }
+            target?.let { rx ->
+                rx.imagePath?.let { path -> runCatching { File(path).delete() } }
+                rx.stripFrontPaths.forEach { path -> runCatching { File(path).delete() } }
+                rx.stripBackPaths.forEach { path -> runCatching { File(path).delete() } }
             }
             val remainingMeds = if (alsoDeleteLinkedMeds) {
                 db.medications.filterNot { it.prescriptionId == prescriptionId }
@@ -210,6 +233,7 @@ class RxStorage(context: Context) {
 
         fun computeAdherence(
             items: List<ScheduledDoseItem>,
+            allMedications: List<Medication> = emptyList(),
             nowTime: LocalTime = LocalTime.now()
         ): AdherenceSummary {
             val total = items.size
@@ -223,13 +247,21 @@ class RxStorage(context: Context) {
                 .firstOrNull { it.time.minutesOfDay >= nowMinutes }
                 ?: items.firstOrNull { it.status == DoseStatus.PENDING || it.status == DoseStatus.SNOOZED }
 
+            val unverified = allMedications.count {
+                it.isActive && (
+                    it.verificationStatus == VerificationStatus.NEEDS_STRIP_PHOTO ||
+                        it.verificationStatus == VerificationStatus.MISMATCH_ALERT
+                    )
+            }
+
             return AdherenceSummary(
                 totalToday = total,
                 takenToday = taken,
                 skippedToday = skipped,
                 pendingToday = pending,
                 adherencePercent = pct,
-                nextDue = nextUpcoming
+                nextDue = nextUpcoming,
+                unverifiedMedicationCount = unverified
             )
         }
     }

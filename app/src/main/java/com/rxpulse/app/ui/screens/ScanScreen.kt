@@ -1,7 +1,8 @@
 package com.rxpulse.app.ui.screens
 
-import android.graphics.BitmapFactory
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,25 +18,30 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.CameraAlt
-import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Image
+import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.PictureAsPdf
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Science
+import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.TextFields
+import androidx.compose.material.icons.outlined.Verified
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -57,30 +63,36 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.rxpulse.app.model.DraftMedication
 import com.rxpulse.app.model.MealTiming
 import com.rxpulse.app.model.Medication
+import com.rxpulse.app.model.MedicationForm
 import com.rxpulse.app.model.ParsedPrescriptionDraft
 import com.rxpulse.app.model.ReminderTime
 import com.rxpulse.app.model.ScanEngineMode
+import com.rxpulse.app.model.VerificationStatus
 import com.rxpulse.app.ui.components.MedicationEditorDialog
 import com.rxpulse.app.ui.components.PillTag
 import com.rxpulse.app.ui.components.RxTimePickerDialog
+import com.rxpulse.app.ui.components.VerificationBadge
 import com.rxpulse.app.ui.components.medicationFormIcon
-import java.io.File
+import com.rxpulse.app.ui.components.rememberThumbnailBitmap
 import java.time.LocalDate
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ScanScreen(
     isScanning: Boolean,
+    scanningMessage: String,
     scanError: String?,
     draft: ParsedPrescriptionDraft?,
+    pendingStripFrontPaths: List<String>,
+    pendingStripBackPaths: List<String>,
     hasGeminiKey: Boolean,
     scanEngineMode: ScanEngineMode,
     onTakePhoto: () -> Unit,
@@ -88,6 +100,13 @@ fun ScanScreen(
     onPickPdf: () -> Unit,
     onParseRawText: (String) -> Unit,
     onLoadSample: () -> Unit,
+    onCaptureStripFront: () -> Unit,
+    onPickStripFront: () -> Unit,
+    onCaptureStripBack: () -> Unit,
+    onPickStripBack: () -> Unit,
+    onRemoveStripPhoto: (Boolean, String) -> Unit,
+    onRunStripVerification: () -> Unit,
+    onShareForPharmacistCheck: (DraftMedication) -> Unit,
     onUpdateDraft: (ParsedPrescriptionDraft) -> Unit,
     onClearDraft: () -> Unit,
     onConfirmSaveDraft: (ParsedPrescriptionDraft) -> Unit,
@@ -121,17 +140,19 @@ fun ScanScreen(
                 ) {
                     CircularProgressIndicator(modifier = Modifier.size(44.dp))
                     Text(
-                        text = "Reading prescription...",
-                        style = MaterialTheme.typography.titleLarge
+                        text = scanningMessage.ifBlank { "Reading prescription..." },
+                        style = MaterialTheme.typography.titleLarge,
+                        textAlign = TextAlign.Center
                     )
                     Text(
                         text = if (hasGeminiKey && scanEngineMode == ScanEngineMode.AUTO_AI_PREFERRED) {
-                            "Analyzing handwriting, dosages, and daily schedules with Gemini AI Vision"
+                            "Cross-checking handwriting, medicine strip salts, dosages, and daily schedules with Gemini AI Vision"
                         } else {
                             "Extracting text offline with On-Device ML Kit OCR & clinical Rx parser"
                         },
                         style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
                     )
                 }
             }
@@ -140,9 +161,9 @@ fun ScanScreen(
     }
 
     if (draft == null) {
-        // Upload / Scan Hub
+        // Upload / Scan Hub (India-first 2-step flow)
         LazyColumn(
-            contentPadding = PaddingValues(16.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 92.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
             modifier = modifier.fillMaxSize()
         ) {
@@ -155,18 +176,13 @@ fun ScanScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
                         modifier = Modifier.padding(20.dp)
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Icon(
-                                Icons.Outlined.AutoAwesome,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary
-                            )
                             PillTag(
                                 text = if (hasGeminiKey && scanEngineMode == ScanEngineMode.AUTO_AI_PREFERRED) {
                                     "Gemini AI Vision + Offline OCR"
@@ -174,45 +190,36 @@ fun ScanScreen(
                                     "On-Device Offline OCR"
                                 }
                             )
+                            PillTag(
+                                text = "No pharmacy bill needed",
+                                containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onTertiaryContainer
+                            )
                         }
                         Text(
-                            text = "Upload Medical Prescription",
+                            text = "2-Step Prescription & Strip Check",
                             style = MaterialTheme.typography.headlineSmall,
                             fontWeight = FontWeight.Bold
                         )
-                        Text(
-                            text = "Take a photo or upload a scanned prescription image/PDF. RxPulse extracts every medication, dosage, meal timing, and schedule to set up your reminders automatically.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TwoStepRow(
+                                stepNumber = "1",
+                                title = "Snap or upload the prescription",
+                                description = "Extracts brand names, 1-0-1 / BD / TDS timings, meal rules, alternate-day schedules, and course length."
+                            )
+                            TwoStepRow(
+                                stepNumber = "2",
+                                title = "Snap front & back of your medicine strips",
+                                description = "Auto-verifies exact drug salt & strength from your strips, tubes, or bottles — catches substitutions and mismatches."
+                            )
+                        }
                     }
                 }
             }
 
             if (!scanError.isNullOrBlank()) {
                 item(key = "error") {
-                    Surface(
-                        color = MaterialTheme.colorScheme.errorContainer,
-                        shape = MaterialTheme.shapes.medium,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.padding(14.dp)
-                        ) {
-                            Icon(
-                                Icons.Outlined.WarningAmber,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onErrorContainer
-                            )
-                            Text(
-                                text = scanError,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onErrorContainer
-                            )
-                        }
-                    }
+                    ErrorBanner(message = scanError)
                 }
             }
 
@@ -286,7 +293,7 @@ fun ScanScreen(
                                 style = MaterialTheme.typography.titleSmall
                             )
                             Text(
-                                text = "Run a realistic 5-drug prescription through the parser right now.",
+                                text = "Run a realistic multi-drug prescription through the parser right now.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -317,7 +324,7 @@ fun ScanScreen(
                             color = MaterialTheme.colorScheme.primary
                         )
                         Text(
-                            text = "• Keep the prescription flat in bright light when photographing.\n• Understands 1-0-1, 1-1-1, OD, BD/BID, TDS/TID, QID, HS, Q8H, PRN, before/after food, and course durations.\n• For handwritten doctor prescriptions, add an optional Gemini API key in Settings for AI Vision.",
+                            text = "• Keep the prescription flat in bright light when photographing.\n• In Step 2, lay strips/tubes on a table and take 1 front + 1 back photo — even cut strips work!\n• Understands 1-0-1, 1-1-1, OD, BD/BID, TDS/TID, HS, alternate days, before/after food, and course lengths.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -326,13 +333,8 @@ fun ScanScreen(
             }
         }
     } else {
-        // Review & Confirm Extracted Prescription
-        val previewBitmap = remember(draft.imagePath) {
-            draft.imagePath?.let { path ->
-                val f = File(path)
-                if (f.exists()) runCatching { BitmapFactory.decodeFile(f.absolutePath) }.getOrNull() else null
-            }
-        }
+        // Review & Verify Extracted Prescription
+        val previewBitmap = rememberThumbnailBitmap(draft.imagePath, maxDimPx = 640)
 
         LazyColumn(
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp),
@@ -358,7 +360,7 @@ fun ScanScreen(
                                 PillTag(text = draft.engineUsed)
                                 Spacer(Modifier.height(6.dp))
                                 Text(
-                                    text = "Review Extracted Prescription",
+                                    text = "Review & Verify Prescription",
                                     style = MaterialTheme.typography.titleLarge
                                 )
                             }
@@ -367,9 +369,17 @@ fun ScanScreen(
                             }
                         }
 
+                        if (draft.clinicalContext.isNotBlank()) {
+                            PillTag(
+                                text = "Context: ${draft.clinicalContext}",
+                                containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onTertiaryContainer
+                            )
+                        }
+
                         if (previewBitmap != null) {
                             Image(
-                                bitmap = previewBitmap.asImageBitmap(),
+                                bitmap = previewBitmap,
                                 contentDescription = "Scanned prescription preview",
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier
@@ -427,6 +437,68 @@ fun ScanScreen(
                                 Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
                                 Text("Re-parse Edited Text")
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!scanError.isNullOrBlank()) {
+                item(key = "review_error") {
+                    ErrorBanner(message = scanError)
+                }
+            }
+
+            // Step 2: Strip Verification Triangulation Card
+            item(key = "strip_verification_card") {
+                StripVerificationCard(
+                    pendingStripFrontPaths = pendingStripFrontPaths,
+                    pendingStripBackPaths = pendingStripBackPaths,
+                    unverifiedCount = draft.unverifiedCount,
+                    onCaptureStripFront = onCaptureStripFront,
+                    onPickStripFront = onPickStripFront,
+                    onCaptureStripBack = onCaptureStripBack,
+                    onPickStripBack = onPickStripBack,
+                    onRemoveStripPhoto = onRemoveStripPhoto,
+                    onRunStripVerification = onRunStripVerification
+                )
+            }
+
+            // Safety Alerts Banner (duplicate salts, strength mismatch, etc.)
+            if (draft.safetyAlerts.isNotEmpty()) {
+                item(key = "safety_alerts") {
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                        shape = MaterialTheme.shapes.large,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(16.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    Icons.Outlined.WarningAmber,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                                Text(
+                                    text = "Safety Alerts (${draft.safetyAlerts.size})",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                            }
+                            draft.safetyAlerts.forEach { alert ->
+                                Text(
+                                    text = "• $alert",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
                             }
                         }
                     }
@@ -491,23 +563,32 @@ fun ScanScreen(
                             }
                             onUpdateDraft(draft.copy(medications = updated))
                         }
-                    }
+                    },
+                    onShareForPharmacistCheck = { onShareForPharmacistCheck(med) }
                 )
             }
 
             item(key = "confirm_cta") {
+                val hasUnverified = draft.unverifiedCount > 0
                 Button(
                     enabled = draft.medications.isNotEmpty(),
                     onClick = { onConfirmSaveDraft(draft) },
                     shape = RoundedCornerShape(20.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(54.dp)
+                        .height(56.dp)
                 ) {
-                    Icon(Icons.Outlined.Check, contentDescription = null)
+                    Icon(
+                        if (hasUnverified) Icons.Outlined.Schedule else Icons.Outlined.Verified,
+                        contentDescription = null
+                    )
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = "Save & Create Reminders (${draft.medications.size})",
+                        text = if (hasUnverified) {
+                            "Save & Remind Me to Verify (${draft.unverifiedCount} unverified)"
+                        } else {
+                            "Save & Schedule Verified Reminders (${draft.medications.size})"
+                        },
                         style = MaterialTheme.typography.titleSmall
                     )
                 }
@@ -553,15 +634,25 @@ fun ScanScreen(
             initialMedication = Medication(
                 id = current.tempId,
                 name = current.name,
+                prescribedName = current.prescribedName,
+                dispensedBrandName = current.dispensedBrandName,
+                genericComposition = current.genericComposition,
                 dosage = current.dosage,
                 form = current.form,
                 times = current.times,
+                intervalDays = current.intervalDays,
                 mealTiming = current.mealTiming,
+                bodyAreaOrRoute = current.bodyAreaOrRoute,
                 frequencyLabel = current.frequencyLabel,
+                totalQuantity = current.totalQuantity,
                 durationDays = current.durationDays,
                 startDateEpochDay = LocalDate.now().toEpochDay(),
                 instructions = current.instructions,
-                isAsNeeded = current.isAsNeeded
+                isAsNeeded = current.isAsNeeded,
+                verificationStatus = current.verificationStatus,
+                verificationNote = current.verificationNote,
+                safetyWarnings = current.safetyWarnings,
+                stripImagePath = current.stripImagePath
             ),
             onDismiss = { editingDraftMed = null },
             onSave = { edited ->
@@ -569,11 +660,15 @@ fun ScanScreen(
                     if (it.tempId == current.tempId) {
                         it.copy(
                             name = edited.name,
+                            genericComposition = edited.genericComposition,
                             dosage = edited.dosage,
                             form = edited.form,
                             times = edited.times,
+                            intervalDays = edited.intervalDays,
                             mealTiming = edited.mealTiming,
+                            bodyAreaOrRoute = edited.bodyAreaOrRoute,
                             frequencyLabel = edited.frequencyLabel,
+                            totalQuantity = edited.totalQuantity,
                             durationDays = edited.durationDays,
                             instructions = edited.instructions,
                             isAsNeeded = edited.isAsNeeded,
@@ -594,14 +689,19 @@ fun ScanScreen(
             onSave = { added ->
                 val newItem = DraftMedication(
                     name = added.name,
+                    genericComposition = added.genericComposition,
                     dosage = added.dosage,
                     form = added.form,
                     times = added.times,
+                    intervalDays = added.intervalDays,
                     mealTiming = added.mealTiming,
+                    bodyAreaOrRoute = added.bodyAreaOrRoute,
                     frequencyLabel = added.frequencyLabel,
+                    totalQuantity = added.totalQuantity,
                     durationDays = added.durationDays,
                     instructions = added.instructions,
-                    isAsNeeded = added.isAsNeeded
+                    isAsNeeded = added.isAsNeeded,
+                    verificationStatus = VerificationStatus.MANUAL
                 )
                 onUpdateDraft(targetDraft.copy(medications = targetDraft.medications + newItem))
                 addingNewDraftMed = false
@@ -626,6 +726,293 @@ fun ScanScreen(
                 timePickerTargetId = null
             }
         )
+    }
+}
+
+@Composable
+private fun TwoStepRow(
+    stepNumber: String,
+    title: String,
+    description: String
+) {
+    Row(
+        verticalAlignment = Alignment.Top,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Surface(
+            color = MaterialTheme.colorScheme.primary,
+            contentColor = MaterialTheme.colorScheme.onPrimary,
+            shape = CircleShape,
+            modifier = Modifier.size(24.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Text(
+                    text = stepNumber,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+        Column(
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+            modifier = Modifier.weight(1f)
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                text = description,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+@Composable
+private fun ErrorBanner(message: String) {
+    Surface(
+        color = MaterialTheme.colorScheme.errorContainer,
+        shape = MaterialTheme.shapes.medium,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.padding(14.dp)
+        ) {
+            Icon(
+                Icons.Outlined.WarningAmber,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onErrorContainer
+            )
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onErrorContainer
+            )
+        }
+    }
+}
+
+@Composable
+private fun StripVerificationCard(
+    pendingStripFrontPaths: List<String>,
+    pendingStripBackPaths: List<String>,
+    unverifiedCount: Int,
+    onCaptureStripFront: () -> Unit,
+    onPickStripFront: () -> Unit,
+    onCaptureStripBack: () -> Unit,
+    onPickStripBack: () -> Unit,
+    onRemoveStripPhoto: (Boolean, String) -> Unit,
+    onRunStripVerification: () -> Unit
+) {
+    val hasAnyStripPhoto = pendingStripFrontPaths.isNotEmpty() || pendingStripBackPaths.isNotEmpty()
+
+    Card(
+        shape = MaterialTheme.shapes.extraLarge,
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f)
+        ),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.padding(16.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Surface(
+                    color = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.size(40.dp)
+                ) {
+                    Icon(
+                        Icons.Outlined.PhotoCamera,
+                        contentDescription = null,
+                        modifier = Modifier.padding(9.dp)
+                    )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Step 2: Verify with Medicine Strips (Front & Back)",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    if (unverifiedCount > 0) {
+                        Text(
+                            text = "$unverifiedCount item${if (unverifiedCount == 1) "" else "s"} pending verification",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+            }
+
+            Text(
+                text = "Lay your medicine strips/bottles on a table — snap 1 photo of the front and 1 photo of the back (even cut strips work!). No pharmacy bill needed.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            // Front buttons
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                FilledTonalButton(
+                    onClick = onCaptureStripFront,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Outlined.CameraAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Camera Front", style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                }
+                OutlinedButton(
+                    onClick = onPickStripFront,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Outlined.Image, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Gallery Front", style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                }
+            }
+
+            if (pendingStripFrontPaths.isNotEmpty()) {
+                StripThumbnailRow(
+                    label = "Front (${pendingStripFrontPaths.size})",
+                    paths = pendingStripFrontPaths,
+                    onRemove = { path -> onRemoveStripPhoto(true, path) }
+                )
+            }
+
+            // Back buttons
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                FilledTonalButton(
+                    onClick = onCaptureStripBack,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Outlined.CameraAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Camera Back", style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                }
+                OutlinedButton(
+                    onClick = onPickStripBack,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Outlined.Image, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Gallery Back", style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                }
+            }
+
+            if (pendingStripBackPaths.isNotEmpty()) {
+                StripThumbnailRow(
+                    label = "Back (${pendingStripBackPaths.size})",
+                    paths = pendingStripBackPaths,
+                    onRemove = { path -> onRemoveStripPhoto(false, path) }
+                )
+            }
+
+            Button(
+                enabled = hasAnyStripPhoto,
+                onClick = onRunStripVerification,
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+            ) {
+                Icon(Icons.Outlined.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = "Match & Verify Strips",
+                    style = MaterialTheme.typography.titleSmall
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun StripThumbnailRow(
+    label: String,
+    paths: List<String>,
+    onRemove: (String) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        LazyRow(
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            items(paths, key = { it }) { path ->
+                val thumb = rememberThumbnailBitmap(path, maxDimPx = 192)
+                Box(modifier = Modifier.size(70.dp)) {
+                    if (thumb != null) {
+                        Image(
+                            bitmap = thumb,
+                            contentDescription = "$label strip photo",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .clip(RoundedCornerShape(14.dp))
+                        )
+                    } else {
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxSize()
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    Icons.Outlined.Image,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+
+                    Surface(
+                        onClick = { onRemove(path) },
+                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.90f),
+                        contentColor = MaterialTheme.colorScheme.onSurface,
+                        shape = CircleShape,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(4.dp)
+                            .size(22.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                Icons.Outlined.Close,
+                                contentDescription = "Remove strip photo",
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -690,8 +1077,20 @@ private fun DraftMedicationCard(
     onEdit: () -> Unit,
     onDelete: () -> Unit,
     onAddTime: () -> Unit,
-    onRemoveTime: (ReminderTime) -> Unit
+    onRemoveTime: (ReminderTime) -> Unit,
+    onShareForPharmacistCheck: () -> Unit
 ) {
+    val stripThumb = rememberThumbnailBitmap(med.stripImagePath, maxDimPx = 160)
+    val intervalBadge = when (med.intervalDays.coerceIn(1, 30)) {
+        1 -> null
+        2 -> "Alternate days"
+        7 -> "Weekly"
+        else -> "Every ${med.intervalDays} days"
+    }
+    val hasBrandDiff = med.dispensedBrandName.isNotBlank() &&
+        med.prescribedName.isNotBlank() &&
+        !med.dispensedBrandName.equals(med.prescribedName, ignoreCase = true)
+
     Card(
         shape = MaterialTheme.shapes.large,
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
@@ -701,25 +1100,71 @@ private fun DraftMedicationCard(
             verticalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier.padding(14.dp)
         ) {
+            // Top verification badge + edit/delete actions
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Surface(
-                    color = MaterialTheme.colorScheme.secondaryContainer,
-                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.size(42.dp)
-                ) {
-                    Icon(
-                        medicationFormIcon(med.form),
-                        contentDescription = null,
-                        modifier = Modifier.padding(9.dp)
-                    )
+                VerificationBadge(status = med.verificationStatus)
+                Row {
+                    IconButton(onClick = onEdit, modifier = Modifier.size(36.dp)) {
+                        Icon(Icons.Outlined.Edit, contentDescription = "Edit medication", modifier = Modifier.size(20.dp))
+                    }
+                    IconButton(onClick = onDelete, modifier = Modifier.size(36.dp)) {
+                        Icon(Icons.Outlined.DeleteOutline, contentDescription = "Remove medication", modifier = Modifier.size(20.dp))
+                    }
                 }
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(text = med.name, style = MaterialTheme.typography.titleMedium)
+            }
+
+            // Strip thumbnail or Form icon + Brand name & Generic salt
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                if (stripThumb != null) {
+                    Image(
+                        bitmap = stripThumb,
+                        contentDescription = "${med.name} strip thumbnail",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                    )
+                } else {
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.size(48.dp)
+                    ) {
+                        Icon(
+                            medicationFormIcon(med.form),
+                            contentDescription = null,
+                            modifier = Modifier.padding(11.dp)
+                        )
+                    }
+                }
+
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(
+                        text = med.name,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    if (med.genericComposition.isNotBlank()) {
+                        Text(
+                            text = med.genericComposition,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
                     val subtitle = buildList {
                         if (med.dosage.isNotBlank()) add(med.dosage)
                         add(med.form.label)
@@ -731,20 +1176,53 @@ private fun DraftMedicationCard(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                IconButton(onClick = onEdit) {
-                    Icon(Icons.Outlined.Edit, contentDescription = "Edit medication")
-                }
-                IconButton(onClick = onDelete) {
-                    Icon(Icons.Outlined.DeleteOutline, contentDescription = "Remove medication")
+            }
+
+            // Substitute / different dispensed brand callout pill
+            if (hasBrandDiff) {
+                Surface(
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "Doctor wrote: ${med.prescribedName} • Strip: ${med.dispensedBrandName}",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
                 }
             }
 
+            // Metadata chips: mealTiming, intervalDays, bodyAreaOrRoute, totalQuantity, durationDays
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 if (med.mealTiming != MealTiming.ANYTIME) {
                     PillTag(text = med.mealTiming.label)
+                }
+                if (intervalBadge != null) {
+                    PillTag(
+                        text = intervalBadge,
+                        containerColor = MaterialTheme.colorScheme.primaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                    )
+                }
+                if (med.bodyAreaOrRoute.isNotBlank()) {
+                    PillTag(
+                        text = med.bodyAreaOrRoute,
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                        contentColor = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+                if (med.totalQuantity != null && med.totalQuantity > 0) {
+                    PillTag(
+                        text = formatTotalQuantity(med.totalQuantity, med.form),
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
                 if (med.durationDays != null) {
                     PillTag(
@@ -799,6 +1277,56 @@ private fun DraftMedicationCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
+
+            if (med.verificationNote.isNotBlank()) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.7f),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = med.verificationNote,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                    )
+                }
+            }
+
+            if (med.safetyWarnings.isNotEmpty()) {
+                Surface(
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.padding(10.dp)
+                    ) {
+                        med.safetyWarnings.forEach { warning ->
+                            Row(
+                                verticalAlignment = Alignment.Top,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    Icons.Outlined.WarningAmber,
+                                    contentDescription = null,
+                                    modifier = Modifier
+                                        .padding(top = 1.dp)
+                                        .size(15.dp)
+                                )
+                                Text(
+                                    text = warning,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             if (med.confidenceNote.isNotBlank()) {
                 Text(
                     text = med.confidenceNote,
@@ -806,6 +1334,42 @@ private fun DraftMedicationCard(
                     color = MaterialTheme.colorScheme.tertiary
                 )
             }
+
+            if (med.verificationStatus == VerificationStatus.NEEDS_STRIP_PHOTO ||
+                med.verificationStatus == VerificationStatus.MISMATCH_ALERT
+            ) {
+                FilledTonalButton(
+                    onClick = onShareForPharmacistCheck,
+                    colors = if (med.verificationStatus == VerificationStatus.MISMATCH_ALERT) {
+                        ButtonDefaults.filledTonalButtonColors(
+                            containerColor = MaterialTheme.colorScheme.errorContainer,
+                            contentColor = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                    } else {
+                        ButtonDefaults.filledTonalButtonColors()
+                    },
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
+                ) {
+                    Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Ask Pharmacist / Doctor", style = MaterialTheme.typography.labelLarge)
+                }
+            }
         }
     }
+}
+
+private fun formatTotalQuantity(qty: Int, form: MedicationForm): String {
+    val unit = when (form) {
+        MedicationForm.TABLET -> if (qty == 1) "tab" else "tabs"
+        MedicationForm.CAPSULE -> if (qty == 1) "cap" else "caps"
+        MedicationForm.SYRUP, MedicationForm.LOTION -> if (qty == 1) "bottle" else "bottles"
+        MedicationForm.TOPICAL -> if (qty == 1) "tube" else "tubes"
+        MedicationForm.SOAP -> if (qty == 1) "bar" else "bars"
+        MedicationForm.INJECTION -> if (qty == 1) "vial" else "vials"
+        MedicationForm.DROPS -> if (qty == 1) "bottle" else "bottles"
+        MedicationForm.INHALER -> if (qty == 1) "inhaler" else "inhalers"
+        MedicationForm.OTHER -> if (qty == 1) "unit" else "units"
+    }
+    return "$qty $unit"
 }

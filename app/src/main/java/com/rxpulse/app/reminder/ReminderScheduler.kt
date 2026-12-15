@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.graphics.BitmapFactory
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -14,6 +15,7 @@ import com.rxpulse.app.model.DoseKeys
 import com.rxpulse.app.model.Medication
 import com.rxpulse.app.model.ReminderTime
 import com.rxpulse.app.ui.MainActivity
+import java.io.File
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.ZoneId
@@ -131,11 +133,20 @@ object ReminderScheduler {
         if (!medication.isActive || medication.isAsNeeded) return null
         val startDate = LocalDate.ofEpochDay(medication.startDateEpochDay)
         val endDateExclusive = medication.durationDays?.let { startDate.plusDays(it.toLong()) }
+        val interval = medication.safeIntervalDays.toLong()
 
         var candidateDate = if (now.toLocalDate().isBefore(startDate)) startDate else now.toLocalDate()
+
+        // Align candidateDate onto the medication's intervalDays grid (e.g. alternate days = every 2 days)
+        val daysOffset = candidateDate.toEpochDay() - startDate.toEpochDay()
+        val remainder = daysOffset % interval
+        if (remainder != 0L) {
+            candidateDate = candidateDate.plusDays(interval - remainder)
+        }
+
         var candidate = candidateDate.atTime(time.hour.coerceIn(0, 23), time.minute.coerceIn(0, 59))
         if (!candidate.isAfter(now)) {
-            candidateDate = candidateDate.plusDays(1)
+            candidateDate = candidateDate.plusDays(interval)
             candidate = candidateDate.atTime(time.hour.coerceIn(0, 23), time.minute.coerceIn(0, 59))
         }
 
@@ -215,6 +226,9 @@ object ReminderScheduler {
         minute: Int,
         epochDay: Long,
         snoozeMinutes: Int,
+        genericComposition: String = "",
+        bodyAreaOrRoute: String = "",
+        stripImagePath: String? = null,
         isTest: Boolean = false
     ) {
         ensureNotificationChannel(context)
@@ -222,9 +236,9 @@ object ReminderScheduler {
         val title = if (dosage.isNotBlank()) "$medicationName • $dosage" else medicationName
         val subtitle = buildString {
             append("Scheduled for ${time.formatted12h()}")
-            if (mealHint.isNotBlank() && mealHint != "Anytime") {
-                append(" • $mealHint")
-            }
+            if (bodyAreaOrRoute.isNotBlank()) append(" • $bodyAreaOrRoute")
+            if (mealHint.isNotBlank() && mealHint != "Anytime") append(" • $mealHint")
+            if (genericComposition.isNotBlank()) append("\nSalt: $genericComposition")
             if (isTest) append(" (Test Alert)")
         }
 
@@ -238,15 +252,31 @@ object ReminderScheduler {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val stripBitmap = stripImagePath?.let { path ->
+            val file = File(path)
+            if (file.exists()) runCatching { BitmapFactory.decodeFile(file.absolutePath) }.getOrNull() else null
+        }
+
         val builder = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_rx_pulse)
             .setContentTitle(title)
-            .setContentText(subtitle)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(subtitle))
+            .setContentText(subtitle.lineSequence().firstOrNull().orEmpty())
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_REMINDER)
             .setAutoCancel(true)
             .setContentIntent(contentPi)
+
+        if (stripBitmap != null) {
+            builder
+                .setLargeIcon(stripBitmap)
+                .setStyle(
+                    NotificationCompat.BigPictureStyle()
+                        .bigPicture(stripBitmap)
+                        .setSummaryText(subtitle)
+                )
+        } else {
+            builder.setStyle(NotificationCompat.BigTextStyle().bigText(subtitle))
+        }
 
         if (!isTest) {
             val takenPi = buildActionPendingIntent(

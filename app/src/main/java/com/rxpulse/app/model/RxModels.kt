@@ -28,6 +28,8 @@ enum class MedicationForm(val label: String) {
     INJECTION("Injection"),
     INHALER("Inhaler"),
     TOPICAL("Topical"),
+    SOAP("Soap / Wash"),
+    LOTION("Lotion"),
     OTHER("Other")
 }
 
@@ -38,6 +40,15 @@ enum class MealTiming(val label: String, val shortHint: String) {
     AFTER_FOOD("After food", "Take after eating"),
     WITH_FOOD("With food", "Take alongside a meal"),
     EMPTY_STOMACH("Empty stomach", "Take on an empty stomach")
+}
+
+@Serializable
+enum class VerificationStatus(val badgeLabel: String) {
+    VERIFIED_EXACT("Verified"),
+    VERIFIED_SUBSTITUTE("Verified • Same Salt"),
+    NEEDS_STRIP_PHOTO("Snap Strip to Verify"),
+    MISMATCH_ALERT("Check Mismatch"),
+    MANUAL("Manual Entry")
 }
 
 @Serializable
@@ -113,28 +124,50 @@ data class Medication(
     val id: String = UUID.randomUUID().toString(),
     val prescriptionId: String? = null,
     val name: String,
+    val prescribedName: String = "",
+    val dispensedBrandName: String = "",
+    val genericComposition: String = "",
     val dosage: String = "",
     val form: MedicationForm = MedicationForm.TABLET,
     val times: List<ReminderTime> = listOf(ReminderTime(8, 0)),
+    val intervalDays: Int = 1,
     val mealTiming: MealTiming = MealTiming.ANYTIME,
+    val bodyAreaOrRoute: String = "",
     val frequencyLabel: String = "Once daily",
+    val totalQuantity: Int? = null,
     val durationDays: Int? = null,
     val startDateEpochDay: Long = LocalDate.now().toEpochDay(),
     val instructions: String = "",
     val isActive: Boolean = true,
-    val isAsNeeded: Boolean = false
+    val isAsNeeded: Boolean = false,
+    val verificationStatus: VerificationStatus = VerificationStatus.MANUAL,
+    val verificationNote: String = "",
+    val safetyWarnings: List<String> = emptyList(),
+    val stripImagePath: String? = null
 ) {
+    val safeIntervalDays: Int
+        get() = intervalDays.coerceIn(1, 30)
+
     fun isScheduledOn(epochDay: Long): Boolean {
         if (!isActive || isAsNeeded || times.isEmpty()) return false
         if (epochDay < startDateEpochDay) return false
-        val dur = durationDays ?: return true
-        return epochDay < startDateEpochDay + dur
+        val dur = durationDays
+        if (dur != null && epochDay >= startDateEpochDay + dur) return false
+        val daysSinceStart = epochDay - startDateEpochDay
+        return (daysSinceStart % safeIntervalDays.toLong()) == 0L
     }
 
     fun remainingDays(todayEpochDay: Long): Int? {
         val dur = durationDays ?: return null
         val endDayExclusive = startDateEpochDay + dur
         return (endDayExclusive - todayEpochDay).toInt().coerceAtLeast(0)
+    }
+
+    fun intervalBadge(): String? = when (safeIntervalDays) {
+        1 -> null
+        2 -> "Alternate days"
+        7 -> "Weekly"
+        else -> "Every $safeIntervalDays days"
     }
 }
 
@@ -145,8 +178,11 @@ data class PrescriptionRecord(
     val title: String,
     val doctorName: String = "",
     val clinicName: String = "",
+    val clinicalContext: String = "",
     val prescribedDateText: String = "",
     val imagePath: String? = null,
+    val stripFrontPaths: List<String> = emptyList(),
+    val stripBackPaths: List<String> = emptyList(),
     val rawExtractedText: String = "",
     val engineUsed: String = "On-Device OCR",
     val createdAtEpochMs: Long = System.currentTimeMillis()
@@ -191,14 +227,24 @@ data class RxDatabaseSnapshot(
 data class DraftMedication(
     val tempId: String = UUID.randomUUID().toString(),
     val name: String,
+    val prescribedName: String = "",
+    val dispensedBrandName: String = "",
+    val genericComposition: String = "",
     val dosage: String = "",
     val form: MedicationForm = MedicationForm.TABLET,
     val times: List<ReminderTime> = listOf(ReminderTime(8, 0)),
+    val intervalDays: Int = 1,
     val mealTiming: MealTiming = MealTiming.ANYTIME,
+    val bodyAreaOrRoute: String = "",
     val frequencyLabel: String = "Once daily",
+    val totalQuantity: Int? = null,
     val durationDays: Int? = null,
     val instructions: String = "",
     val isAsNeeded: Boolean = false,
+    val verificationStatus: VerificationStatus = VerificationStatus.NEEDS_STRIP_PHOTO,
+    val verificationNote: String = "",
+    val safetyWarnings: List<String> = emptyList(),
+    val stripImagePath: String? = null,
     val confidenceNote: String = ""
 )
 
@@ -206,13 +252,26 @@ data class DraftMedication(
 data class ParsedPrescriptionDraft(
     val doctorName: String = "",
     val clinicName: String = "",
+    val clinicalContext: String = "",
     val prescribedDateText: String = "",
     val rawExtractedText: String = "",
     val engineUsed: String = "On-Device OCR",
     val imagePath: String? = null,
+    val stripFrontPaths: List<String> = emptyList(),
+    val stripBackPaths: List<String> = emptyList(),
     val medications: List<DraftMedication> = emptyList(),
-    val warnings: List<String> = emptyList()
-)
+    val warnings: List<String> = emptyList(),
+    val safetyAlerts: List<String> = emptyList()
+) {
+    val unverifiedCount: Int
+        get() = medications.count {
+            it.verificationStatus == VerificationStatus.NEEDS_STRIP_PHOTO ||
+                it.verificationStatus == VerificationStatus.MISMATCH_ALERT
+        }
+
+    val mismatchCount: Int
+        get() = medications.count { it.verificationStatus == VerificationStatus.MISMATCH_ALERT }
+}
 
 @Immutable
 data class ScheduledDoseItem(
@@ -230,7 +289,8 @@ data class AdherenceSummary(
     val skippedToday: Int,
     val pendingToday: Int,
     val adherencePercent: Int,
-    val nextDue: ScheduledDoseItem?
+    val nextDue: ScheduledDoseItem?,
+    val unverifiedMedicationCount: Int = 0
 )
 
 object DoseKeys {
