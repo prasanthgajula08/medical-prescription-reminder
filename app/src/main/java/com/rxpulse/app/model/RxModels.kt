@@ -209,7 +209,7 @@ data class AppSettings(
     val updateRepoSlug: String = "prasanthgajula08/medical-prescription-reminder",
     val scanEngineMode: ScanEngineMode = ScanEngineMode.AUTO_AI_PREFERRED,
     val geminiApiKey: String = "",
-    val geminiModel: String = "gemini-2.5-flash",
+    val geminiModel: String = "gemini-4-hydrogen",
     val timeSlots: TimeSlotPreferences = TimeSlotPreferences(),
     val snoozeMinutes: Int = 15
 )

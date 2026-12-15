@@ -43,7 +43,15 @@ class RxStorage(context: Context) {
         return runCatching {
             val raw = dbFile.readText()
             if (raw.isBlank()) RxDatabaseSnapshot()
-            else json.decodeFromString<RxDatabaseSnapshot>(raw)
+            else {
+                val parsed = json.decodeFromString<RxDatabaseSnapshot>(raw)
+                // Auto-migrate deprecated gemini-2.5-flash default to gemini-4-hydrogen
+                if (parsed.settings.geminiModel.trim().equals("gemini-2.5-flash", ignoreCase = true)) {
+                    parsed.copy(settings = parsed.settings.copy(geminiModel = "gemini-4-hydrogen"))
+                } else {
+                    parsed
+                }
+            }
         }.getOrDefault(RxDatabaseSnapshot())
     }
 

@@ -35,11 +35,65 @@ import kotlin.math.ceil
 class GeminiVisionExtractor(
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
+        .readTimeout(75, TimeUnit.SECONDS)
         .writeTimeout(35, TimeUnit.SECONDS)
         .build()
 ) {
     private val json = Json { ignoreUnknownKeys = true }
+
+    companion object {
+        const val DEFAULT_MODEL = "gemini-4-hydrogen"
+        val FALLBACK_MODELS = listOf(
+            "gemini-4-hydrogen",
+            "gemini-3.8-flash",
+            "gemini-3.6-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-2.5-flash-lite"
+        )
+    }
+
+    suspend fun testConnection(apiKey: String, preferredModel: String): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanKey = apiKey.trim()
+            require(cleanKey.isNotBlank()) { "Please enter your Gemini API key first" }
+            val candidates = buildCandidateModels(preferredModel)
+            val testPayload = buildJsonObject {
+                put(
+                    "contents",
+                    buildJsonArray {
+                        add(
+                            buildJsonObject {
+                                put("parts", buildJsonArray { add(buildJsonObject { put("text", "Reply with OK") }) })
+                            }
+                        )
+                    }
+                )
+            }.toString()
+
+            var lastError = "No working Gemini model found"
+            for (candidate in candidates) {
+                val (code, body) = executeGenerateContent(candidate, cleanKey, testPayload)
+                if (code in 200..299) {
+                    return@runCatching candidate
+                }
+                lastError = "HTTP $code ($candidate): ${extractApiErrorMessage(body)}"
+                if (code != 404) {
+                    throw IllegalStateException(lastError)
+                }
+            }
+
+            val discovered = discoverAvailableGenerateModels(cleanKey)
+            for (candidate in discovered) {
+                if (candidate in candidates) continue
+                val (code, body) = executeGenerateContent(candidate, cleanKey, testPayload)
+                if (code in 200..299) {
+                    return@runCatching candidate
+                }
+                lastError = "HTTP $code ($candidate): ${extractApiErrorMessage(body)}"
+            }
+            throw IllegalStateException(lastError)
+        }
+    }
 
     suspend fun extractFromImages(
         prescriptionBitmaps: List<Bitmap>,
@@ -62,7 +116,7 @@ class GeminiVisionExtractor(
                     stripBackBitmaps.isNotEmpty()
             ) { "At least one prescription or medicine strip image is required" }
 
-            val model = modelName.trim().ifBlank { "gemini-2.5-flash" }
+            val requestedModel = normalizeModelName(modelName).ifBlank { DEFAULT_MODEL }
             val hasStripPhotos = stripFrontBitmaps.isNotEmpty() || stripBackBitmaps.isNotEmpty()
 
             val prompt = buildTriangulationPrompt(
@@ -134,31 +188,146 @@ class GeminiVisionExtractor(
                 )
             }
 
-            val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent"
+            val payloadStr = payload.toString()
+            val candidates = buildCandidateModels(requestedModel)
+            var lastError = "Gemini API request failed"
+
+            for (candidate in candidates) {
+                val (code, bodyStr) = executeGenerateContent(candidate, cleanKey, payloadStr)
+                if (code in 200..299) {
+                    return@runCatching parseGeminiResponse(
+                        rawApiResponse = bodyStr,
+                        modelName = candidate,
+                        timeSlots = timeSlots,
+                        savedImagePath = savedPrescriptionPath ?: existingDraft?.imagePath,
+                        savedFrontPaths = savedFrontPaths,
+                        savedBackPaths = savedBackPaths,
+                        hasStripPhotos = hasStripPhotos,
+                        existingDraft = existingDraft
+                    )
+                }
+                lastError = "Gemini API HTTP $code ($candidate): ${extractApiErrorMessage(bodyStr)}"
+                if (code != 404) {
+                    throw IllegalStateException(lastError)
+                }
+            }
+
+            // Auto-discover active generateContent models on this API key if all static candidates returned 404
+            val discovered = discoverAvailableGenerateModels(cleanKey)
+            for (candidate in discovered) {
+                if (candidate in candidates) continue
+                val (code, bodyStr) = executeGenerateContent(candidate, cleanKey, payloadStr)
+                if (code in 200..299) {
+                    return@runCatching parseGeminiResponse(
+                        rawApiResponse = bodyStr,
+                        modelName = candidate,
+                        timeSlots = timeSlots,
+                        savedImagePath = savedPrescriptionPath ?: existingDraft?.imagePath,
+                        savedFrontPaths = savedFrontPaths,
+                        savedBackPaths = savedBackPaths,
+                        hasStripPhotos = hasStripPhotos,
+                        existingDraft = existingDraft
+                    )
+                }
+                lastError = "Gemini API HTTP $code ($candidate): ${extractApiErrorMessage(bodyStr)}"
+                if (code != 404) {
+                    throw IllegalStateException(lastError)
+                }
+            }
+
+            throw IllegalStateException(lastError)
+        }
+    }
+
+    private fun normalizeModelName(raw: String): String {
+        return raw.trim()
+            .removePrefix("models/")
+            .removePrefix("publishers/google/models/")
+            .trim()
+    }
+
+    private fun buildCandidateModels(requested: String): List<String> {
+        val clean = normalizeModelName(requested)
+        return buildList {
+            if (clean.isNotBlank() && clean != "gemini-2.5-flash") {
+                add(clean)
+            }
+            addAll(FALLBACK_MODELS)
+            if (clean == "gemini-2.5-flash") {
+                add(clean)
+            }
+        }.distinct()
+    }
+
+    private fun executeGenerateContent(model: String, apiKey: String, payloadStr: String): Pair<Int, String> {
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent"
+        val request = Request.Builder()
+            .url(url)
+            .header("x-goog-api-key", apiKey)
+            .header("Content-Type", "application/json")
+            .post(payloadStr.toRequestBody("application/json".toMediaType()))
+            .build()
+
+        return httpClient.newCall(request).execute().use { response ->
+            response.code to response.body?.string().orEmpty()
+        }
+    }
+
+    private fun discoverAvailableGenerateModels(apiKey: String): List<String> {
+        return runCatching {
             val request = Request.Builder()
-                .url(url)
-                .header("x-goog-api-key", cleanKey)
-                .header("Content-Type", "application/json")
-                .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                .url("https://generativelanguage.googleapis.com/v1beta/models?pageSize=50")
+                .header("x-goog-api-key", apiKey)
+                .get()
                 .build()
 
             httpClient.newCall(request).execute().use { response ->
-                val bodyStr = response.body?.string().orEmpty()
-                if (!response.isSuccessful) {
-                    throw IllegalStateException("Gemini API HTTP ${response.code}: ${bodyStr.take(180)}")
-                }
-                parseGeminiResponse(
-                    rawApiResponse = bodyStr,
-                    modelName = model,
-                    timeSlots = timeSlots,
-                    savedImagePath = savedPrescriptionPath ?: existingDraft?.imagePath,
-                    savedFrontPaths = savedFrontPaths,
-                    savedBackPaths = savedBackPaths,
-                    hasStripPhotos = hasStripPhotos,
-                    existingDraft = existingDraft
+                if (!response.isSuccessful) return@runCatching emptyList()
+                val raw = response.body?.string().orEmpty()
+                val models = json.parseToJsonElement(raw).jsonObject["models"]?.jsonArray
+                    ?: return@runCatching emptyList()
+
+                models.mapNotNull { elem ->
+                    val obj = elem.jsonObject
+                    val name = obj["name"]?.jsonPrimitive?.contentOrNull?.removePrefix("models/")?.trim().orEmpty()
+                    val methods = obj["supportedGenerationMethods"]?.jsonArray
+                        ?.mapNotNull { it.jsonPrimitive.contentOrNull }
+                        .orEmpty()
+                    val lower = name.lowercase(Locale.US)
+                    if (
+                        name.startsWith("gemini-") &&
+                        "generateContent" in methods &&
+                        !lower.contains("tts") &&
+                        !lower.contains("embedding") &&
+                        !lower.contains("image") &&
+                        !lower.contains("audio") &&
+                        !lower.contains("robotics") &&
+                        !lower.contains("live")
+                    ) {
+                        name
+                    } else {
+                        null
+                    }
+                }.sortedWith(
+                    compareByDescending<String> {
+                        when {
+                            it.contains("hydrogen") -> 5
+                            it.contains("flash") && !it.contains("lite") -> 4
+                            it.contains("flash-lite") -> 3
+                            it.contains("gemini-4") -> 2
+                            else -> 1
+                        }
+                    }.thenByDescending { it }
                 )
             }
-        }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun extractApiErrorMessage(rawBody: String): String {
+        return runCatching {
+            val errObj = json.parseToJsonElement(rawBody).jsonObject["error"]?.jsonObject
+            errObj?.get("message")?.jsonPrimitive?.contentOrNull?.trim()
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: rawBody.take(160)
     }
 
     internal fun parseGeminiResponse(
@@ -172,11 +341,17 @@ class GeminiVisionExtractor(
         existingDraft: ParsedPrescriptionDraft? = null
     ): ParsedPrescriptionDraft {
         val root = json.parseToJsonElement(rawApiResponse).jsonObject
-        val text = root["candidates"]?.jsonArray
+        val partsArray = root["candidates"]?.jsonArray
             ?.firstOrNull()?.jsonObject
             ?.get("content")?.jsonObject
             ?.get("parts")?.jsonArray
-            ?.firstOrNull()?.jsonObject
+        val text = (
+            partsArray?.lastOrNull { elem ->
+                val obj = elem.jsonObject
+                obj["thought"]?.jsonPrimitive?.booleanOrNull != true &&
+                    !obj["text"]?.jsonPrimitive?.contentOrNull.isNullOrBlank()
+            } ?: partsArray?.firstOrNull()
+        )?.jsonObject
             ?.get("text")?.jsonPrimitive?.contentOrNull
             ?.trim()
             .orEmpty()

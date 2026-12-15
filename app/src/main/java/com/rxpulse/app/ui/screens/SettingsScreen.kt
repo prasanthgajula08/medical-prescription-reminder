@@ -3,6 +3,8 @@ package com.rxpulse.app.ui.screens
 import android.os.Build
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -28,6 +30,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -44,7 +47,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import com.rxpulse.app.scanner.GeminiVisionExtractor
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -61,7 +67,7 @@ import com.rxpulse.app.update.UpdateStatus
 
 private enum class SlotEditorTarget { MORNING, AFTERNOON, EVENING, BEDTIME }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     settings: AppSettings,
@@ -81,6 +87,11 @@ fun SettingsScreen(
     var modelText by remember(settings.geminiModel) { mutableStateOf(settings.geminiModel) }
     var revealApiKey by remember { mutableStateOf(false) }
     var editingSlot by remember { mutableStateOf<SlotEditorTarget?>(null) }
+    var isTestingApi by remember { mutableStateOf(false) }
+    var apiTestMessage by remember { mutableStateOf<String?>(null) }
+    var apiTestSuccess by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val geminiTester = remember { GeminiVisionExtractor() }
 
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
@@ -198,13 +209,68 @@ fun SettingsScreen(
                     value = modelText,
                     onValueChange = {
                         modelText = it
-                        onUpdateSettings { s -> s.copy(geminiModel = it.trim().ifBlank { "gemini-2.5-flash" }) }
+                        onUpdateSettings { s -> s.copy(geminiModel = it.trim().ifBlank { GeminiVisionExtractor.DEFAULT_MODEL }) }
                     },
                     label = { Text("Gemini vision model") },
+                    supportingText = { Text("Auto-falls back to an active model if a model ID returns 404") },
                     singleLine = true,
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.fillMaxWidth()
                 )
+
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    listOf("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite").forEach { preset ->
+                        FilterChip(
+                            selected = modelText.trim() == preset,
+                            onClick = {
+                                modelText = preset
+                                onUpdateSettings { s -> s.copy(geminiModel = preset) }
+                            },
+                            label = { Text(preset) }
+                        )
+                    }
+                }
+
+                FilledTonalButton(
+                    enabled = apiKeyText.isNotBlank() && !isTestingApi,
+                    onClick = {
+                        isTestingApi = true
+                        apiTestMessage = null
+                        scope.launch {
+                            val res = geminiTester.testConnection(apiKeyText, modelText)
+                            isTestingApi = false
+                            res.onSuccess { workingModel ->
+                                apiTestSuccess = true
+                                apiTestMessage = "Connected ✓ Using $workingModel"
+                                modelText = workingModel
+                                onUpdateSettings { s -> s.copy(geminiModel = workingModel) }
+                            }.onFailure { err ->
+                                apiTestSuccess = false
+                                apiTestMessage = err.message ?: "Connection failed"
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    if (isTestingApi) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Testing Gemini API...")
+                    } else {
+                        Text("Test API Key & Auto-Select Model")
+                    }
+                }
+
+                if (!apiTestMessage.isNullOrBlank()) {
+                    Text(
+                        text = apiTestMessage!!,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (apiTestSuccess) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                    )
+                }
             }
         }
 
