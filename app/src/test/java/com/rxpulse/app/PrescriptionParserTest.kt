@@ -328,4 +328,51 @@ class PrescriptionParserTest {
             med.verificationNote.contains("Domperidone", ignoreCase = true)
         )
     }
+
+    @Test
+    fun parsesRealWorldShorthandWeeklyGuardSpacingAndPediatricDropTrap() {
+        // 1. Real Indian shorthand from curated folders: C. prefix, 1x2, 10/7 fraction duration, weekly Vit D3 guard, Thyronorm + Shelcal spacing
+        val rx = """
+            Dr. Kaushal Kishore
+            1. C. Neurokind Plus (30) 0-0-1 A/F
+            2. Tab. Glizid 80 mg 1x2 10/7
+            3. Cap. Uprise-D3 60000 IU (8) A/F
+            4. Tab. Thyronorm 50 mcg 1-0-0 E/S 3/12
+            5. Tab. Shelcal 500 mg 0-1-0 A/F x 30 days
+        """.trimIndent()
+
+        val draft = PrescriptionParser.parse(rx)
+        assertEquals(5, draft.medications.size)
+
+        val neuro = draft.medications[0]
+        assertEquals(MedicationForm.CAPSULE, neuro.form)
+
+        val glizid = draft.medications[1]
+        assertEquals(2, glizid.times.size) // 1x2 = twice daily
+        assertEquals(10, glizid.durationDays) // 10/7 = 10 days
+
+        val vitD = draft.medications[2]
+        assertEquals(7, vitD.intervalDays) // High-dose 60,000 IU guard: NEVER default to daily!
+        assertTrue(vitD.safetyWarnings.any { it.contains("weekly", ignoreCase = true) })
+
+        val thyro = draft.medications[3]
+        assertEquals(90, thyro.durationDays) // 3/12 = 90 days
+
+        // Levothyroxine + Calcium 4-hour spacing interaction alert
+        assertTrue(
+            "Expected 4-hour Levothyroxine+Calcium spacing alert, got: ${draft.safetyAlerts}",
+            draft.safetyAlerts.any { it.contains("4 hours", ignoreCase = true) && it.contains("Thyronorm", ignoreCase = true) }
+        )
+
+        // 2. Pediatric denominator concentration trap: Rx says Calpol 250 mg/5 ml (50 mg/ml), bottle is Calpol Drops 100 mg/ml (2x stronger!)
+        val pedRx = PrescriptionParser.parse("Syp. Calpol 250 mg/5 ml 1-1-1 x 3 days")
+        val wrongDrops = PrescriptionParser.triangulateOfflineWithStripText(
+            draft = pedRx,
+            stripOcrText = "Calpol Paediatric Drops\nParacetamol Paediatric Oral Drops IP 100 mg/ml",
+            stripFrontPath = "/tmp/calpol_drops.jpg",
+            stripBackPath = null
+        )
+        assertEquals(VerificationStatus.MISMATCH_ALERT, wrongDrops.medications.first().verificationStatus)
+        assertTrue(wrongDrops.medications.first().verificationNote.contains("Concentration mismatch", ignoreCase = true))
+    }
 }

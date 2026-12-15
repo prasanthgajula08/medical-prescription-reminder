@@ -491,18 +491,63 @@ class GeminiVisionExtractor(
 
         val rawStatusStr = obj["verificationStatus"]?.jsonPrimitive?.contentOrNull?.trim()?.uppercase(Locale.US).orEmpty()
         val parsedStatus = VerificationStatus.entries.firstOrNull { it.name == rawStatusStr }
-        val verificationStatus = when {
-            parsedStatus != null -> parsedStatus
-            !hasStripPhotos -> VerificationStatus.NEEDS_STRIP_PHOTO
-            dispensedBrandName.isNotBlank() || genericComposition.isNotBlank() -> VerificationStatus.VERIFIED_EXACT
-            else -> VerificationStatus.NEEDS_STRIP_PHOTO
-        }
-
         val verificationNote = obj["verificationNote"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-        val safetyWarnings = obj["safetyWarnings"]?.jsonArray
+        val rawSafetyWarnings = obj["safetyWarnings"]?.jsonArray
             ?.mapNotNull { it.jsonPrimitive.contentOrNull?.trim()?.takeIf { s -> s.isNotBlank() } }
             ?.distinct()
             .orEmpty()
+
+        // Hard safety guard: never auto-verify loose/unboxed unprinted pills or items with blank salt when status wasn't explicitly set
+        val looksLikeLooseUnboxed = listOf(name, verificationNote, instructions)
+            .joinToString(" ")
+            .lowercase(Locale.US)
+            .let { text ->
+                text.contains("loose pill") || text.contains("loose capsule") ||
+                    text.contains("unboxed") || text.contains("no blister") || text.contains("without strip")
+            }
+
+        val verificationStatus = when {
+            looksLikeLooseUnboxed && parsedStatus != VerificationStatus.MISMATCH_ALERT ->
+                VerificationStatus.NEEDS_STRIP_PHOTO
+            parsedStatus != null -> parsedStatus
+            !hasStripPhotos -> VerificationStatus.NEEDS_STRIP_PHOTO
+            dispensedBrandName.isNotBlank() && genericComposition.isNotBlank() -> VerificationStatus.VERIFIED_EXACT
+            else -> VerificationStatus.NEEDS_STRIP_PHOTO
+        }
+
+        // Deterministic safety guard: high-dose weekly drugs (Vit D3 60,000 IU / Fluconazole 150 mg / Alendronate 70 mg)
+        // must NEVER silently default to daily when frequency is missing or unconfirmed.
+        val highDoseWeeklyCheck = PrescriptionParser.isHighDoseWeeklyDrug(
+            name = "$name $prescribedName $dispensedBrandName",
+            composition = genericComposition,
+            dosage = dosage
+        )
+        val explicitDailyMention = frequencyLabel.lowercase(Locale.US).contains("daily") &&
+            !frequencyLabel.lowercase(Locale.US).contains("weekly") &&
+            obj["intervalDays"]?.jsonPrimitive?.intOrNull != null
+        val safeIntervalDays = if (highDoseWeeklyCheck && intervalDays == 1 && !explicitDailyMention) 7 else intervalDays
+        val safeFrequencyLabel = if (highDoseWeeklyCheck && safeIntervalDays == 7 && !frequencyLabel.lowercase(Locale.US).contains("week")) {
+            "Once weekly (confirm with doctor)"
+        } else {
+            frequencyLabel
+        }
+        val safetyWarnings = buildList {
+            addAll(rawSafetyWarnings)
+            if (highDoseWeeklyCheck && safeIntervalDays == 7 && rawSafetyWarnings.none { it.contains("weekly", ignoreCase = true) }) {
+                add("High-dose weekly medication — confirm ONCE-WEEKLY dosing (never take daily unless specifically directed by your doctor).")
+            }
+            if (verificationStatus == VerificationStatus.VERIFIED_SUBSTITUTE &&
+                PrescriptionParser.isNarrowTherapeuticIndexDrug("$name $genericComposition") &&
+                rawSafetyWarnings.none { it.contains("brand", ignoreCase = true) }
+            ) {
+                add("Narrow therapeutic index drug — maintain consistent brand and confirm any brand switch with your doctor/lab monitoring.")
+            }
+        }.distinct()
+
+        val finalTimesAfterGuard = when {
+            looksLikeLooseUnboxed && verificationStatus == VerificationStatus.NEEDS_STRIP_PHOTO -> emptyList()
+            else -> finalTimes
+        }
 
         val attachedStripPath = if (
             hasStripPhotos &&
@@ -522,11 +567,11 @@ class GeminiVisionExtractor(
             genericComposition = genericComposition,
             dosage = dosage,
             form = form,
-            times = finalTimes,
-            intervalDays = intervalDays,
+            times = finalTimesAfterGuard,
+            intervalDays = safeIntervalDays,
             mealTiming = mealTiming,
             bodyAreaOrRoute = bodyAreaOrRoute,
-            frequencyLabel = frequencyLabel,
+            frequencyLabel = safeFrequencyLabel,
             totalQuantity = totalQuantity,
             durationDays = finalDurationDays,
             instructions = instructions,
@@ -609,36 +654,43 @@ class GeminiVisionExtractor(
 
             $existingDraftContext
 
-            INDIAN PRESCRIPTION SHORTHAND & CLINICAL RULES:
-            1. Prefixes & Forms:
-               - "T." / "Tab." -> TABLET; "Cap." -> CAPSULE; "Syp." -> SYRUP; "E/A" (External Application) / "L/A" (Local Application) -> set bodyAreaOrRoute and use SOAP, LOTION, or TOPICAL as appropriate; "Soap" / "Face Wash" -> SOAP; "Lotion" -> LOTION; "Cream" / "Oint." / "Gel" -> TOPICAL.
-            2. Schedules & Meal Timing:
-               - "1-0-1" or BD/BID -> ["${slots.morning().formatted24h()}", "${slots.evening().formatted24h()}"]
-               - "1-1-1" or TDS/TID -> ["${slots.morning().formatted24h()}", "${slots.afternoon().formatted24h()}", "${slots.evening().formatted24h()}"]
-               - "1-0-0" or OD / "✓ M" -> ["${slots.morning().formatted24h()}"]
+            INDIAN & GLOBAL PRESCRIPTION SHORTHAND & CLINICAL SAFETY RULES:
+            1. Prefixes, Forms & INN Synonyms:
+               - "T." / "Tab." -> TABLET; "C." / "Cap." -> CAPSULE; "Syp." / "Susp." / "Gargle" -> SYRUP (or OTHER for oral rinses with clear gargle instructions); "E/A" (External Application) / "L/A" (Local Application) -> set bodyAreaOrRoute and use SOAP, LOTION, or TOPICAL as appropriate; "Soap" / "Face Wash" -> SOAP; "Lotion" -> LOTION; "Cream" / "Oint." / "Gel" -> TOPICAL.
+               - Treat clinical INN synonyms as identical salts: Acetaminophen = Paracetamol, Thyroxine = Levothyroxine, Amoxycillin = Amoxicillin.
+            2. Schedules, Multiplicative Shorthand & High-Dose Weekly Guards:
+               - "1-0-1", "1x2", "1---0---1", or BD/BID -> ["${slots.morning().formatted24h()}", "${slots.evening().formatted24h()}"]
+               - "1-1-1", "1x3", or TDS/TID -> ["${slots.morning().formatted24h()}", "${slots.afternoon().formatted24h()}", "${slots.evening().formatted24h()}"]
+               - "1-0-0", "1x1", "PO daily", OD, or "✓ M" -> ["${slots.morning().formatted24h()}"]
                - "0-1-0" / "✓ A" -> ["${slots.afternoon().formatted24h()}"]
-               - "0-0-1" / Evening -> ["${slots.evening().formatted24h()}"]
+               - "0-0-1" / "0---0---1" / Evening -> ["${slots.evening().formatted24h()}"]
                - "HS" / "Night" / "✓ N" -> ["${slots.bedtime().formatted24h()}"]
                - "M/A/N" -> ["${slots.morning().formatted24h()}", "${slots.afternoon().formatted24h()}", "${slots.bedtime().formatted24h()}"]
                - "QID" / "1-1-1-1" -> ["${slots.morning().formatted24h()}", "${slots.afternoon().formatted24h()}", "${slots.evening().formatted24h()}", "${slots.bedtime().formatted24h()}"]
-               - "PRN" / "SOS" / as needed -> isAsNeeded: true, times24h: []
-               - "B/F" / AC -> BEFORE_FOOD; "A/F" / PC -> AFTER_FOOD; "E/S" -> EMPTY_STOMACH.
-               - "alt. days" / "alternate days" / "every 2 days" -> intervalDays: 2; "weekly" -> intervalDays: 7; daily -> intervalDays: 1.
-            3. Circled / Parenthesized Quantities & Math Cross-Verification:
-               - Read circled/parenthesized tablet counts like (6), (10), (5), (30) or #10 into "totalQuantity".
-               - If durationDays is not written, compute durationDays = ceil(totalQuantity / times24h.length) * intervalDays (e.g., (6) at 1-0-1 = 3 days; (10) at 1-0-1 = 5 days).
-               - If BOTH duration and quantity are written (e.g., "x 2 months" = 60 days AND "(30)" at once daily), check the math: 30 capsules over 60 days at 1/day confirms intervalDays = 2 (alternate days)! Flag genuine math mismatches in safetyWarnings.
+               - "PRN" / "SOS" / "q4h PRN" / as needed -> isAsNeeded: true, times24h: []
+               - "B/F" / AC -> BEFORE_FOOD; "A/F" / PC -> AFTER_FOOD; "E/S" -> EMPTY_STOMACH; Latin "c" or "c̄" means "with" (e.g., "c water").
+               - "alt. days" / "alternate days" / "every 2 days" -> intervalDays: 2; "weekly" / "1/week" -> intervalDays: 7; daily -> intervalDays: 1.
+               - CRITICAL WEEKLY OVERDOSE GUARD: High-dose weekly drugs (Cholecalciferol / Vitamin D3 60,000 IU / 60K / Uprise-D3 60K, Fluconazole 150 mg / Forcan-150, Alendronate 70 mg, weekly Methotrexate) MUST NEVER default to daily (intervalDays: 1) if schedule is omitted — use intervalDays: 7 and add a CRITICAL safetyWarning confirming once-weekly dosing!
+            3. Quantities, Commonwealth Fraction Durations & Math Cross-Verification:
+               - Read circled/parenthesized/hashed counts like (6), (10), (5), (30), #21 into "totalQuantity".
+               - Parse Commonwealth fraction durations: "10/7" = 10 days, "2/52" = 14 days, "3/12" = 90 days.
+               - If durationDays is not written, compute durationDays = ceil(totalQuantity / times24h.length) * intervalDays.
+               - If BOTH duration and quantity are written (e.g., "x 2 months" = 60 days AND "(30)" at once daily), check the math: 30 over 60 days confirms intervalDays = 2 (alternate days). Flag genuine math mismatches in safetyWarnings.
             4. Split Body-Area Schedules:
                - If a single topical product has TWO DIFFERENT schedules for two body areas (e.g., "Apply on Back daily, Face alternate days"), emit TWO distinct medication objects with "bodyAreaOrRoute" set to "Back" (intervalDays: 1) and "Face" (intervalDays: 2).
-            5. Cut Strips & Triangulation Rules (when strip photos are attached):
-               - Indian pharmacies often cut blister strips, slicing off part of the brand logo. Use the foil backing's printed generic salt composition + mg/% strength + prescription clinical context ("c/o", diagnosis) to accurately identify the medicine!
-               - Exact brand & matching strength/concentration -> verificationStatus: "VERIFIED_EXACT".
+            5. Cut Strips, Rotated Strips, Loose Pills & Triangulation Rules (when strip photos are attached):
+               - Read rotated/sideways/upside-down strips carefully! Indian pharmacies often cut blister strips, slicing off part of the brand logo — use the foil backing's printed generic salt composition + mg/% strength + Rx clinical context to identify the medicine.
+               - CRITICAL LOOSE PILL & TRUNCATED STRIP BAN: Unboxed/loose tablets or capsules without intact labeled packaging/foil showing printed active salt AND mg/% strength MUST NEVER be verified from color, shape, or size alone — ALWAYS emit verificationStatus: "NEEDS_STRIP_PHOTO" and times24h: [] with a warning to photograph the labeled blister foil or ask a pharmacist! Likewise, if a cut strip hides BOTH brand name and salt/mg strength (showing only barcode/manufacturer/pack size), NEVER guess — return "NEEDS_STRIP_PHOTO".
+               - Inspect visible expiry dates (EXP) on strips/bottles — if expired, add a CRITICAL expired-medicine warning to both safetyWarnings and top-level safetyAlerts!
+               - Exact brand & matching strength/concentration/form -> verificationStatus: "VERIFIED_EXACT".
                - Always populate "genericComposition" with exact per-salt concentrations from the strip (e.g., "Cefpodoxime Proxetil 200 mg + Potassium Clavulanate 125 mg", "Aceclofenac 100 mg + Paracetamol 325 mg", "Tretinoin 0.025% w/w", "Paracetamol 125 mg/5 ml"). If the prescription omitted strength (e.g., "Tab. ACENEXT-P"), backfill "dosage" from the strip (e.g., "100 mg + 325 mg").
-               - Pharmacist Brand Substitution (different Indian brand name, e.g. Zerodol-P instead of Acenext-P, or Pan-40 instead of Pantrat, with the EXACT SAME active generic salt(s) and matching strength/concentration) -> verificationStatus: "VERIFIED_SUBSTITUTE", set prescribedName to doctor's brand, dispensedBrandName to strip's brand, genericComposition to the active salts with strengths, and verificationNote to "Pharmacist brand equivalent (same medicine salt)".
-               - Wrong Strength, Wrong Concentration, Extra/Missing Salt (FDC mismatch), or Wrong Drug (e.g., Rx says 0.025% or 125 mg/5 ml or 250 mg, strip says 0.05% w/w or 250 mg/5 ml or 500 mg; OR Rx says plain Pantoprazole 40 mg [Pantrat 40] but strip is Pan-D [Pantoprazole + Domperidone] with an extra active salt) -> verificationStatus: "MISMATCH_ALERT", explain the conflict clearly in verificationNote, AND add to both safetyWarnings and top-level safetyAlerts!
-            6. Duplicate Active Ingredients (Safety Check):
-               - If two or more separate medications share an active salt (e.g., two tablets both containing Paracetamol, Aceclofenac, or Pantoprazole), add a clear patient-safe warning in BOTH top-level "safetyAlerts" AND each affected medication's "safetyWarnings".
-            7. Honest Uncertainty Rule:
+               - Pharmacist Brand Substitution (different Indian brand with the EXACT SAME active generic salt(s), strength/concentration, and compatible dosage form) -> verificationStatus: "VERIFIED_SUBSTITUTE", set prescribedName to doctor's brand, dispensedBrandName to strip's brand, genericComposition to the active salts with strengths. EXCEPTION — Narrow Therapeutic Index (NTI) drugs (Levothyroxine/Thyroxine mcg, Warfarin, Phenytoin, Carbamazepine, Digoxin, Lithium): always add a brand-consistency / lab-monitoring safetyWarning!
+               - MISMATCH_ALERT triggers: (a) Wrong strength or topical % (0.025% vs 0.05% w/w); (b) CRITICAL Pediatric Liquid Denominator Trap — ALWAYS normalize liquid concentrations to mg/ml (e.g., 100 mg/ml drops = 500 mg/5 ml is 2x stronger than 250 mg/5 ml suspension and 4x stronger than 120 mg/5 ml!); (c) Extra/Missing Salt FDC swaps (plain Pan 40 vs Pan-D with Domperidone, plain Amoxicillin vs Augmentin with Clavulanate, plain Candid vs Candid-B steroid, plain Moxicip vs Moxicip-D steroid); (d) Clinically significant form swaps (Capsule vs Tablet FDC, MDI Inhaler vs Rotacap, Dispense As Written swaps); (e) Wrong drug. Always explain clearly in verificationNote AND add to both safetyWarnings and top-level safetyAlerts!
+            6. Clinical Safety, Interactions & Duplicate Active Ingredients:
+               - Flag identical active salt duplicates (including Acetaminophen = Paracetamol, hidden Paracetamol in combo painkillers, overlapping Domperidone/Amlodipine/Clavulanate) AND same-class therapeutic duplicates (dual H1 antihistamines, dual antibiotics, dual sulfonylureas) in BOTH top-level "safetyAlerts" and per-medication "safetyWarnings".
+               - Flag key administration/spacing interactions: Levothyroxine + Calcium/Iron supplements (separate by ≥4 hours on empty stomach), antacid gels + oral tablets (separate by ≥2 hours), multiple eye drops (space 5–10 minutes apart), ICS inhalers (rinse mouth after use).
+            7. Honest Uncertainty & Cross-Document Coherence Rule:
+               - First check document type & patient/visit coherence: if an uploaded prescription photo is actually a non-prescription diagnostic/consult note with zero prescribed drugs, OR if a pharmacy bill/strip belongs to a different patient or contains unprescribed packs absent from the Rx, NEVER fabricate daily schedules — emit verificationStatus: "MISMATCH_ALERT" and a "CRITICAL DOCUMENT MISMATCH" entry in top-level safetyAlerts!
                - If NO medicine strip photos are provided and the prescription is handwritten or any drug name/strength is uncertain, set verificationStatus: "NEEDS_STRIP_PHOTO". NEVER pretend uncertain handwriting is VERIFIED_EXACT!
 
             Return ONLY a valid JSON object matching this exact schema:

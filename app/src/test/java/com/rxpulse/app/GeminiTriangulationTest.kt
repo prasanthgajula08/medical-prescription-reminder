@@ -268,4 +268,80 @@ class GeminiTriangulationTest {
         assertNull(draft.medications.first().stripImagePath)
         assertEquals(1, draft.unverifiedCount)
     }
+
+    @Test
+    fun enforcesLooseUnboxedCapsuleRefusalWeeklyGuardAndNtiSubstituteWarning() {
+        val innerJson = """
+            {
+              "doctorName": "Dr. Test",
+              "clinicName": "Clinic",
+              "clinicalContext": "Hypothyroidism & Vitamin D deficiency",
+              "prescribedDate": "15 Dec 2026",
+              "rawText": "Loose capsule + Uprise-D3 60K + Thyronorm 50 mcg",
+              "safetyAlerts": [],
+              "medications": [
+                {
+                  "name": "Unidentified Loose Capsule",
+                  "prescribedName": "Unknown",
+                  "dispensedBrandName": "",
+                  "genericComposition": "",
+                  "dosage": "",
+                  "form": "CAPSULE",
+                  "frequencyLabel": "Once daily",
+                  "times24h": ["08:00"],
+                  "verificationStatus": "VERIFIED_EXACT",
+                  "verificationNote": "Loose capsule without strip or blister foil",
+                  "safetyWarnings": []
+                },
+                {
+                  "name": "Uprise-D3 60K",
+                  "prescribedName": "Cap. Uprise-D3 60K",
+                  "dispensedBrandName": "Uprise-D3 60K",
+                  "genericComposition": "Cholecalciferol 60000 IU",
+                  "dosage": "60000 IU",
+                  "form": "CAPSULE",
+                  "frequencyLabel": "Once",
+                  "times24h": ["08:00"],
+                  "verificationStatus": "VERIFIED_EXACT",
+                  "verificationNote": "Verified",
+                  "safetyWarnings": []
+                },
+                {
+                  "name": "Thyronorm 50",
+                  "prescribedName": "Thyronorm 50 mcg",
+                  "dispensedBrandName": "Eltroxin 50 mcg",
+                  "genericComposition": "Levothyroxine Sodium 50 mcg",
+                  "dosage": "50 mcg",
+                  "form": "TABLET",
+                  "frequencyLabel": "Once daily",
+                  "times24h": ["08:00"],
+                  "verificationStatus": "VERIFIED_SUBSTITUTE",
+                  "verificationNote": "Same salt",
+                  "safetyWarnings": []
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val draft = extractor.parseGeminiResponse(
+            rawApiResponse = wrapInGeminiEnvelope(innerJson),
+            modelName = "gemini-4-hydrogen",
+            timeSlots = slots,
+            savedImagePath = "/files/rx.jpg",
+            savedFrontPaths = listOf("/files/strip.jpg"),
+            hasStripPhotos = true
+        )
+
+        val loose = draft.medications[0]
+        assertEquals(VerificationStatus.NEEDS_STRIP_PHOTO, loose.verificationStatus)
+        assertTrue(loose.times.isEmpty())
+
+        val vitD = draft.medications[1]
+        assertEquals(7, vitD.intervalDays)
+        assertTrue(vitD.safetyWarnings.any { it.contains("weekly", ignoreCase = true) })
+
+        val thyro = draft.medications[2]
+        assertEquals(VerificationStatus.VERIFIED_SUBSTITUTE, thyro.verificationStatus)
+        assertTrue(thyro.safetyWarnings.any { it.contains("brand", ignoreCase = true) })
+    }
 }

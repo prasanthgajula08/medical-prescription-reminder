@@ -16,23 +16,24 @@ import kotlin.math.min
 /**
  * Deterministic on-device medical prescription parser & offline Indian strip triangulation engine.
  * Supports:
- * - Indian clinic shorthand: T. / Tab., Cap., Syp., E/A, L/A, Soap, Lotion, Cream, Oint.,
+ * - Indian clinic shorthand: T. / T / Tab. / Cap, / Syp., E/A, L/A, Soap, Lotion, Cream, Oint.,
  *   ✓ M / ✓ N, M/A/N, B/F, A/F, E/S, alt. days / alternate days / every 2 days, weekly,
- *   circled/parenthesized quantities like (6), (10), (30) or #10.
+ *   circled/parenthesized quantities like (6), (10), (30) or #10, and OCR lookalike cleanup.
  * - Clinical context extraction: c/o ..., Δ: ..., Diagnosis: ..., Dx: ...
  * - Quantity-to-Duration math self-verification & alternate-day auto-confirmation.
- * - Offline medicine strip OCR triangulation (exact brand, pharmacist salt substitute, strength mismatch).
+ * - Offline medicine strip OCR triangulation (exact brand, pharmacist salt substitute, cut-strip foil,
+ *   FDC extra/missing salt mismatch, strength/concentration mismatch).
  * - Duplicate active ingredient (salt) and math conflict detection.
  */
 object PrescriptionParser {
 
     private val formPrefixRegex = Regex(
-        """^(?:rx[:.\s]*)?(?:\d+[.)]\s*|[•\-*]\s*)?(?:(?:e\s*/\s*a|l\s*/\s*a)\b\.?\s*)?(t\.\s*|tab(?:let)?s?|cap(?:sule)?s?|syp|syrup|susp(?:ension)?|inj(?:ection)?|drop(?:s)?|eye\s*drops?|ear\s*drops?|nasal\s*drops?|inhaler|rotacap|respules?|oint(?:ment)?|cream|gel|lotion|soap|face\s*wash|body\s*wash|wash|powder|sachet|patch)\b\.?\s*""",
+        """^(?:rx[:.\s]*)?(?:\d+[.)]\s*|[•\-*]\s*)?(?:(?:e\s*/\s*a|l\s*/\s*a)\b[.,]?\s*)?(?:[tc][.,]?\s+|(?:tab(?:let)?s?|cap(?:sule)?s?|syp|syrup|susp(?:ension)?|inj(?:ection)?|eye\s*drops?|ear\s*drops?|nasal\s*drops?|drop(?:s)?|inhaler|rotacap|respules?|oint(?:ment)?|cream|gel|lotion|soap|face\s*wash|body\s*wash|wash|gargle(?:s)?|powder|sachet|patch)\b[.,]?\s*)""",
         RegexOption.IGNORE_CASE
     )
 
     private val routePrefixOnlyRegex = Regex(
-        """^(?:rx[:.\s]*)?(?:\d+[.)]\s*|[•\-*]\s*)?(e\s*/\s*a|l\s*/\s*a)\b\.?\s*""",
+        """^(?:rx[:.\s]*)?(?:\d+[.)]\s*|[•\-*]\s*)?(e\s*/\s*a|l\s*/\s*a)\b[.,]?\s*""",
         RegexOption.IGNORE_CASE
     )
 
@@ -48,8 +49,27 @@ object PrescriptionParser {
         RegexOption.IGNORE_CASE
     )
 
+    private const val SINGLE_DOSAGE_PATTERN =
+        """(?:\d+(?:\.\d+)?\s*(?:mg|mcg|ug|µg|g|gm|iu)\s*/\s*(?:\d+(?:\.\d+)?)?\s*ml\b|\d+(?:\.\d+)?\s*%(?:\s*(?:w/w|w/v|v/v)\b)?|\d+(?:\.\d+)?(?:\s*/\s*\d+(?:\.\d+)?)?\s*(?:mg|mcg|ug|µg|g|gm|ml|iu|units?|puffs?|drops?|tsp|tbsp)\b)"""
+
     private val dosageRegex = Regex(
-        """\b(\d+(?:\.\d+)?\s*(?:mg|mcg|ug|µg|g|gm|iu)\s*/\s*(?:\d+(?:\.\d+)?)?\s*ml\b|\d+(?:\.\d+)?\s*%(?:\s*(?:w/w|w/v|v/v)\b)?|\d+(?:\.\d+)?(?:\s*/\s*\d+(?:\.\d+)?)?\s*(?:mg|mcg|ug|µg|g|gm|ml|iu|units?|puffs?|drops?|tsp|tbsp)\b)""",
+        """\b($SINGLE_DOSAGE_PATTERN)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    // Matches multi-strength FDC dosages like "10 mg + 5 mg", "100 mg + 325 mg + 15 mg", "100 mg + 1.5 mg"
+    private val comboDosageRegex = Regex(
+        """\b($SINGLE_DOSAGE_PATTERN(?:\s*\+\s*$SINGLE_DOSAGE_PATTERN){1,2})""",
+        RegexOption.IGNORE_CASE
+    )
+
+    // OCR lookalike normalizers for slot patterns (l-0-l, O-0-1, 1-O-1) and numeric strengths (5OO mg, 4O mg, O.5 mg)
+    private val ocrSlotFixRegex = Regex(
+        """(?<![A-Za-z0-9])([0-3lI|Oo½¼¾](?:\.\d+)?)\s*([-–])\s*([0-3lI|Oo½¼¾](?:\.\d+)?)\s*([-–])\s*([0-3lI|Oo½¼¾](?:\.\d+)?)(?:\s*([-–])\s*([0-3lI|Oo½¼¾](?:\.\d+)?))?(?![A-Za-z0-9])"""
+    )
+
+    private val ocrDosageNumberFixRegex = Regex(
+        """(?<![A-Za-z0-9])([0-9OoIl]+(?:\.[0-9OoIl]+)?)(?=\s*(?:mg|mcg|ug|µg|g|gm|ml|iu|units?|%)(?:\b|[^a-zA-Z]|$))""",
         RegexOption.IGNORE_CASE
     )
 
@@ -87,6 +107,17 @@ object PrescriptionParser {
         RegexOption.IGNORE_CASE
     )
 
+    // Commonwealth clinical fraction durations: 10/7 (10 days), 2/52 (2 weeks = 14 days), 3/12 (3 months = 90 days)
+    private val fractionDurationRegex = Regex(
+        """(?<![\d/])(\d{1,2})\s*/\s*(7|52|12)(?![\d/])"""
+    )
+
+    // Indian multiplicative shorthand: 1x1 (once daily), 1x2 (twice daily), 1x3 (3x daily)
+    private val multiplicativeDoseRegex = Regex(
+        """\b1\s*[x×]\s*([1-4])\b""",
+        RegexOption.IGNORE_CASE
+    )
+
     private val everyHoursRegex = Regex(
         """\b(?:q|every)\s*(\d{1,2})\s*(?:h|hr|hrs|hours?)\b""",
         RegexOption.IGNORE_CASE
@@ -121,6 +152,15 @@ object PrescriptionParser {
         """\b(Dr\.?\s+[A-Z][A-Za-z.\s]{2,35})"""
     )
 
+    private val possessiveDoctorRegex = Regex(
+        """\bDr\.?\s+[A-Z][A-Za-z.\s]{1,30}['’]s\b"""
+    )
+
+    private val clinicLineIndicators = listOf(
+        "clinic", "hospital", "centre", "center", "care", "specialities", "specialties",
+        "foundation", "institute", "diagnostics", "medical", "pharmacy", "health", "opd"
+    )
+
     private val dateRegex = Regex(
         """\b(\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2},?\s+\d{2,4}|\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{2,4})\b""",
         RegexOption.IGNORE_CASE
@@ -147,16 +187,53 @@ object PrescriptionParser {
         "complaints:", "impression:"
     )
 
-    // Curated Indian clinic brand & generic salt catalog for offline triangulation & duplicate salt alerts
+    private val stripNoiseRegex = Regex(
+        """\b(?:mfg|exp\.?|expiry|batch|lot\s*no|m\.?r\.?p|rs\.?\s*\d|incl\.?\s*of\s*all\s*taxes|schedule\s*h|caution|not\s*to\s*be\s*sold|store\s*in\s*a|protect\s*from|keep\s*out\s*of\s*reach|barcode|marketed\s*(?:in|by)|manufactured\s*by|lic\.?\s*no|regd\.?\s*trademark)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val compositionFormStripRegex = Regex(
+        """\b(?:gastro[- ]?resistant|film[- ]?coated|sustained[- ]?release|extended[- ]?release|prolonged[- ]?release|delayed[- ]?release|modified[- ]?release|orally\s*disintegrating|soft\s*gelatin|dispersible|chewable|effervescent|paediatric|pediatric|oral\s*suspension|oral\s*solution|ophthalmic\s*solution|eye\s*drops?|ear\s*drops?|nasal\s*drops?|oral\s*drops?|drops?|tablets?|capsules?|syrup|suspension|solution|inhalation|inhaler|rotacap|respules?|cream|ointment|gel|cleansing\s*bar|foaming\s*face\s*wash|face\s*wash|soap|ip|usp|bp|nf)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val compositionFormMarkerRegex = Regex(
+        """\b(?:tablets?|capsules?|oral\s*suspension|oral\s*solution|ophthalmic\s*solution|eye\s*drops?|ear\s*drops?|nasal\s*drops?|drops?|inhalation|inhaler|rotacap|cream|ointment|gel|cleansing\s*bar|foaming\s*face\s*wash|face\s*wash|lotion|soap|gastro[- ]?resistant|sustained[- ]?release|extended[- ]?release|modified[- ]?release|film[- ]?coated|dispersible|soft\s*gelatin|orally\s*disintegrating|emollient|ip|usp|bp)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val saltNoiseWordsRegex = Regex(
+        """\b(?:oral|orally|disintegrating|suspension|solution|drops?|eye|ear|nasal|ophthalmic|inhaler|inhalation|rotacap|respules?|syrup|elixir|pediatric|paediatric|gastro|resistant|prolonged|sustained|extended|delayed|modified|release|film|coated|soft|gelatin|chewable|dispersible|effervescent|sugar|free|mint|flavour|flavor|eq|equivalent|to|elemental|gentle|moisturizing|foaming|face|body|wash|cleansing|bar|soap|cream|lotion|ointment|gel|tablets?|capsules?|tabs?|caps?|pack|injection|vial|ampoule|ip|usp|bp|nf|diluted|paste|dried|sr|er|cr|dr|pr|xl|xr|dt|md|w/w|w/v|v/v|sodium|potassium|hydrochloride|dihydrochloride|hcl|dihydrate|trihydrate|monohydrate|mesylate|besylate|besilate|maleate|tartrate|succinate|fumarate|bisulfate|bisulphate|sulfate|sulphate|phosphate|propionate|dipropionate|valerate|proxetil|sesquihydrate|oxalate|acetate|citrate|lactate|gluconate|carbonate)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val trailingCalciumSaltRegex = Regex("""^(.+?)\s+calcium$""")
+
+    private val trailingFormOrPharmacopoeiaForBrandRegex = Regex(
+        """\b(?:tablets?|capsules?|ip|usp|bp|gastro[- ]?resistant|film[- ]?coated|oral\s*suspension|oral\s*solution|suspension|syrup|inhaler|cream|ointment|gel|drops?)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    // Curated comprehensive ~95-drug Indian clinical formulary for offline triangulation & duplicate salt alerts
     private data class IndianDrugEntry(
         val id: String,
         val canonicalSalts: List<String>,
         val compositionDisplay: String,
         val knownBrands: List<String>,
         val saltKeywords: List<String>
-    )
+    ) {
+        val canonicalSaltSet: Set<String> = canonicalSalts.toSet()
+        val normalizedBrands: List<Pair<String, String>> = knownBrands
+            .map { it to normalizeForSearch(it) }
+            .filter { it.second.isNotBlank() }
+            .sortedByDescending { it.second.length }
+        val normalizedSaltKeywords: List<String> = saltKeywords
+            .map { normalizeForSearch(it) }
+            .filter { it.isNotBlank() }
+    }
 
     private val indianDrugCatalog: List<IndianDrugEntry> = listOf(
+        // --- Antibiotics & Anti-infectives ---
         IndianDrugEntry(
             id = "cefpo_cv",
             canonicalSalts = listOf("cefpodoxime", "clavulanate"),
@@ -165,98 +242,22 @@ object PrescriptionParser {
                 "cefpo cv", "cefpocv", "cefpo-cv", "gudcef cv", "gudcef-cv",
                 "mahacef cv", "mahacef-cv", "swich cv", "cepodem xp", "cefoprox cv", "monocept cv"
             ),
-            saltKeywords = listOf("cefpodoxime", "clavulanate", "clavulanic")
+            saltKeywords = listOf("cefpodoxime", "proxetil", "clavulanate", "clavulanic")
         ),
         IndianDrugEntry(
             id = "cefpodoxime",
             canonicalSalts = listOf("cefpodoxime"),
             compositionDisplay = "Cefpodoxime Proxetil",
             knownBrands = listOf("cefpo", "gudcef", "mahacef", "cepodem", "cefoprox", "swich", "cefpodoxime"),
-            saltKeywords = listOf("cefpodoxime")
-        ),
-        IndianDrugEntry(
-            id = "aceclofenac_para_serra",
-            canonicalSalts = listOf("aceclofenac", "paracetamol", "serratiopeptidase"),
-            compositionDisplay = "Aceclofenac + Paracetamol + Serratiopeptidase",
-            knownBrands = listOf(
-                "zerodol sp", "zerodol-sp", "acenext sp", "acenext-sp",
-                "hifenac d", "hifenac-d", "signoflam", "aceclo sera"
-            ),
-            saltKeywords = listOf("aceclofenac", "paracetamol", "serratiopeptidase")
-        ),
-        IndianDrugEntry(
-            id = "aceclofenac_para",
-            canonicalSalts = listOf("aceclofenac", "paracetamol"),
-            compositionDisplay = "Aceclofenac + Paracetamol",
-            knownBrands = listOf(
-                "acenext p", "acenext-p", "acenext", "zerodol p", "zerodol-p",
-                "hifenac p", "hifenac-p", "acemiz plus", "dolokind plus",
-                "aldigesic p", "aceclo plus", "movexx plus"
-            ),
-            saltKeywords = listOf("aceclofenac", "paracetamol")
-        ),
-        IndianDrugEntry(
-            id = "pantoprazole_dom",
-            canonicalSalts = listOf("pantoprazole", "domperidone"),
-            compositionDisplay = "Pantoprazole + Domperidone",
-            knownBrands = listOf(
-                "pan d", "pan-d", "pantop d", "pantop-d", "pantop dsr",
-                "pantocid dsr", "pantodac dsr", "pantrat dsr", "pantrat d"
-            ),
-            saltKeywords = listOf("pantoprazole", "domperidone")
-        ),
-        IndianDrugEntry(
-            id = "pantoprazole",
-            canonicalSalts = listOf("pantoprazole"),
-            compositionDisplay = "Pantoprazole",
-            knownBrands = listOf(
-                "pantrat", "pantop", "pan 40", "pan-40", "pan 20", "pan-20",
-                "pantocid", "pantodac", "pantin", "topp", "pantoprazole"
-            ),
-            saltKeywords = listOf("pantoprazole")
-        ),
-        IndianDrugEntry(
-            id = "isotretinoin",
-            canonicalSalts = listOf("isotretinoin"),
-            compositionDisplay = "Isotretinoin",
-            knownBrands = listOf("zitblow", "isotroin", "sotret", "tretiva", "acutret", "isobest", "isotretinoin"),
-            saltKeywords = listOf("isotretinoin")
-        ),
-        IndianDrugEntry(
-            id = "tretinoin",
-            canonicalSalts = listOf("tretinoin"),
-            compositionDisplay = "Tretinoin",
-            knownBrands = listOf("tretin", "retino a", "retino-a", "a ret", "a-ret", "revize", "tretinoin"),
-            saltKeywords = listOf("tretinoin")
-        ),
-        IndianDrugEntry(
-            id = "clobetasol_salicylic",
-            canonicalSalts = listOf("clobetasol", "salicylic acid"),
-            compositionDisplay = "Clobetasol Propionate + Salicylic Acid",
-            knownBrands = listOf("propysalic", "propysalic nf", "propysalic-nf", "salibeta", "clobetamil", "halovate s"),
-            saltKeywords = listOf("clobetasol", "salicylic")
-        ),
-        IndianDrugEntry(
-            id = "salicylic_acid",
-            canonicalSalts = listOf("salicylic acid"),
-            compositionDisplay = "Salicylic Acid",
-            knownBrands = listOf("saslic", "salicylix", "salicylic", "acne aid"),
-            saltKeywords = listOf("salicylic")
-        ),
-        IndianDrugEntry(
-            id = "dew_soft",
-            canonicalSalts = listOf("gentle emollient cleanser"),
-            compositionDisplay = "Gentle Moisturizing Emollient / Aloe & Glycerin",
-            knownBrands = listOf("dew soft", "dewsoft", "cetaphil", "moiz", "episof", "episoft"),
-            saltKeywords = listOf("aloe vera", "glycerin", "cetyl alcohol", "emollient")
+            saltKeywords = listOf("cefpodoxime", "proxetil")
         ),
         IndianDrugEntry(
             id = "amox_clav",
             canonicalSalts = listOf("amoxicillin", "clavulanate"),
             compositionDisplay = "Amoxicillin + Potassium Clavulanate",
             knownBrands = listOf(
-                "augmentin", "moxikind cv", "moxikind-cv", "clavam",
-                "amoxyclav", "moxclav", "advent", "mega cv", "sensiclav"
+                "augmentin duo", "augmentin dds", "augmentin", "moxikind cv", "moxikind-cv",
+                "clavam dry", "clavam", "amoxyclav", "moxclav", "advent", "mega cv", "sensiclav"
             ),
             saltKeywords = listOf("amoxicillin", "amoxycillin", "clavulanate", "clavulanic")
         ),
@@ -275,10 +276,523 @@ object PrescriptionParser {
             saltKeywords = listOf("azithromycin")
         ),
         IndianDrugEntry(
+            id = "cephalexin",
+            canonicalSalts = listOf("cephalexin"),
+            compositionDisplay = "Cephalexin",
+            knownBrands = listOf("phexin", "sporidex", "ceff", "cephalexin", "cefalexin"),
+            saltKeywords = listOf("cephalexin", "cefalexin")
+        ),
+        IndianDrugEntry(
+            id = "cefixime",
+            canonicalSalts = listOf("cefixime"),
+            compositionDisplay = "Cefixime",
+            knownBrands = listOf("taxim-o", "taxim o", "zifi", "mahacef-o", "cefolac", "milixim", "cefixime"),
+            saltKeywords = listOf("cefixime")
+        ),
+        IndianDrugEntry(
+            id = "ofloxacin",
+            canonicalSalts = listOf("ofloxacin"),
+            compositionDisplay = "Ofloxacin",
+            knownBrands = listOf("oflox", "zanocin", "zenflox", "tarivid", "ofloxacin"),
+            saltKeywords = listOf("ofloxacin")
+        ),
+        IndianDrugEntry(
+            id = "ciprofloxacin",
+            canonicalSalts = listOf("ciprofloxacin"),
+            compositionDisplay = "Ciprofloxacin",
+            knownBrands = listOf("ciplox", "cifran", "alcipro", "cipro", "ciprofloxacin"),
+            saltKeywords = listOf("ciprofloxacin")
+        ),
+        IndianDrugEntry(
+            id = "levofloxacin",
+            canonicalSalts = listOf("levofloxacin"),
+            compositionDisplay = "Levofloxacin",
+            knownBrands = listOf("levoflox", "glevo", "loxof", "tavanic", "levofloxacin"),
+            saltKeywords = listOf("levofloxacin")
+        ),
+        IndianDrugEntry(
+            id = "nitrofurantoin",
+            canonicalSalts = listOf("nitrofurantoin"),
+            compositionDisplay = "Nitrofurantoin",
+            knownBrands = listOf("niftas", "urifast", "furadantin", "martifur", "nitrofurantoin"),
+            saltKeywords = listOf("nitrofurantoin")
+        ),
+        IndianDrugEntry(
+            id = "doxycycline",
+            canonicalSalts = listOf("doxycycline"),
+            compositionDisplay = "Doxycycline",
+            knownBrands = listOf("doxt-sl", "doxt sl", "doxy-1", "doxy 1", "minicycline", "doxycycline"),
+            saltKeywords = listOf("doxycycline")
+        ),
+        IndianDrugEntry(
+            id = "metronidazole",
+            canonicalSalts = listOf("metronidazole"),
+            compositionDisplay = "Metronidazole",
+            knownBrands = listOf("flagyl", "metrogyl", "aristogyl", "metronidazole"),
+            saltKeywords = listOf("metronidazole")
+        ),
+        IndianDrugEntry(
+            id = "clarithromycin",
+            canonicalSalts = listOf("clarithromycin"),
+            compositionDisplay = "Clarithromycin",
+            knownBrands = listOf("claribid", "crixan", "clarithro", "clarithromycin"),
+            saltKeywords = listOf("clarithromycin")
+        ),
+
+        // --- PPIs, GERD, GI & Hepatology ---
+        IndianDrugEntry(
+            id = "pantoprazole_dom",
+            canonicalSalts = listOf("pantoprazole", "domperidone"),
+            compositionDisplay = "Pantoprazole + Domperidone",
+            knownBrands = listOf(
+                "pan-d", "pan d", "pantop-d", "pantop d", "pantop dsr",
+                "pantocid dsr", "pantodac dsr", "pantrat dsr", "pantrat d", "pan dsr"
+            ),
+            saltKeywords = listOf("pantoprazole", "domperidone")
+        ),
+        IndianDrugEntry(
+            id = "pantoprazole",
+            canonicalSalts = listOf("pantoprazole"),
+            compositionDisplay = "Pantoprazole",
+            knownBrands = listOf(
+                "pantrat", "pantop", "pan-40", "pan 40", "pan-20", "pan 20",
+                "pantocid", "pantodac", "pantin", "topp", "pantoprazole"
+            ),
+            saltKeywords = listOf("pantoprazole")
+        ),
+        IndianDrugEntry(
+            id = "rabeprazole_dom",
+            canonicalSalts = listOf("rabeprazole", "domperidone"),
+            compositionDisplay = "Rabeprazole + Domperidone",
+            knownBrands = listOf(
+                "razo-d", "razo d", "rabicip-d", "rabicip d", "rabemac dsr",
+                "rablet-d", "rablet d", "cyra-d", "cyra d", "veloz-d", "veloz d"
+            ),
+            saltKeywords = listOf("rabeprazole", "domperidone")
+        ),
+        IndianDrugEntry(
+            id = "rabeprazole",
+            canonicalSalts = listOf("rabeprazole"),
+            compositionDisplay = "Rabeprazole",
+            knownBrands = listOf("razo", "rablet", "rabeloc", "rabicip", "cyra", "veloz", "rabeprazole"),
+            saltKeywords = listOf("rabeprazole")
+        ),
+        IndianDrugEntry(
+            id = "omeprazole_dom",
+            canonicalSalts = listOf("omeprazole", "domperidone"),
+            compositionDisplay = "Omeprazole + Domperidone",
+            knownBrands = listOf("omez-d", "omez d", "ocid-d", "ocid d", "omez dsr"),
+            saltKeywords = listOf("omeprazole", "domperidone")
+        ),
+        IndianDrugEntry(
+            id = "omeprazole",
+            canonicalSalts = listOf("omeprazole"),
+            compositionDisplay = "Omeprazole",
+            knownBrands = listOf("omez", "ocid", "omeprazole"),
+            saltKeywords = listOf("omeprazole")
+        ),
+        IndianDrugEntry(
+            id = "esomeprazole_dom",
+            canonicalSalts = listOf("esomeprazole", "domperidone"),
+            compositionDisplay = "Esomeprazole + Domperidone",
+            knownBrands = listOf("sompraz-d", "sompraz d", "nexpro-rd", "nexpro rd", "esomac-d"),
+            saltKeywords = listOf("esomeprazole", "domperidone")
+        ),
+        IndianDrugEntry(
+            id = "esomeprazole",
+            canonicalSalts = listOf("esomeprazole"),
+            compositionDisplay = "Esomeprazole",
+            knownBrands = listOf("sompraz", "nexpro", "esomac", "esomeprazole"),
+            saltKeywords = listOf("esomeprazole")
+        ),
+        IndianDrugEntry(
+            id = "domperidone",
+            canonicalSalts = listOf("domperidone"),
+            compositionDisplay = "Domperidone",
+            knownBrands = listOf("domstal", "vomistop", "motilium", "domperidone"),
+            saltKeywords = listOf("domperidone")
+        ),
+        IndianDrugEntry(
+            id = "ondansetron",
+            canonicalSalts = listOf("ondansetron"),
+            compositionDisplay = "Ondansetron",
+            knownBrands = listOf("emeset", "ondem", "vomikind", "periset", "ondansetron"),
+            saltKeywords = listOf("ondansetron")
+        ),
+        IndianDrugEntry(
+            id = "ursodeoxycholic_acid",
+            canonicalSalts = listOf("ursodeoxycholic acid"),
+            compositionDisplay = "Ursodeoxycholic Acid",
+            knownBrands = listOf("udiliv", "ursocol", "udihep", "ursokem", "ursodeoxycholic acid"),
+            saltKeywords = listOf("ursodeoxycholic")
+        ),
+        IndianDrugEntry(
+            id = "rifaximin",
+            canonicalSalts = listOf("rifaximin"),
+            compositionDisplay = "Rifaximin",
+            knownBrands = listOf("rifagut", "rcifax", "sibofix", "torfix", "rifaximin"),
+            saltKeywords = listOf("rifaximin")
+        ),
+        IndianDrugEntry(
+            id = "sucralfate",
+            canonicalSalts = listOf("sucralfate"),
+            compositionDisplay = "Sucralfate",
+            knownBrands = listOf("sucrafil", "pepsigard", "sucral", "sparacid", "sucralfate"),
+            saltKeywords = listOf("sucralfate")
+        ),
+
+        // --- Analgesics, NSAIDs, Ortho & Muscle Relaxants ---
+        IndianDrugEntry(
+            id = "aceclofenac_para_serra",
+            canonicalSalts = listOf("aceclofenac", "paracetamol", "serratiopeptidase"),
+            compositionDisplay = "Aceclofenac + Paracetamol + Serratiopeptidase",
+            knownBrands = listOf(
+                "zerodol-sp", "zerodol sp", "acenext-sp", "acenext sp",
+                "hifenac-d", "hifenac d", "signoflam", "aceclo sera"
+            ),
+            saltKeywords = listOf("aceclofenac", "paracetamol", "serratiopeptidase")
+        ),
+        IndianDrugEntry(
+            id = "aceclofenac_para",
+            canonicalSalts = listOf("aceclofenac", "paracetamol"),
+            compositionDisplay = "Aceclofenac + Paracetamol",
+            knownBrands = listOf(
+                "acenext-p", "acenext p", "acenext", "zerodol-p", "zerodol p",
+                "hifenac-p", "hifenac p", "acemiz plus", "dolokind plus",
+                "aldigesic-p", "aldigesic p", "aceclo plus", "movexx plus"
+            ),
+            saltKeywords = listOf("aceclofenac", "paracetamol")
+        ),
+        IndianDrugEntry(
+            id = "aceclofenac",
+            canonicalSalts = listOf("aceclofenac"),
+            compositionDisplay = "Aceclofenac",
+            knownBrands = listOf("zerodol", "hifenac", "acemiz", "aceclofenac"),
+            saltKeywords = listOf("aceclofenac")
+        ),
+        IndianDrugEntry(
+            id = "ibuprofen_para",
+            canonicalSalts = listOf("ibuprofen", "paracetamol"),
+            compositionDisplay = "Ibuprofen + Paracetamol",
+            knownBrands = listOf("combiflam", "ibugesic plus", "flexon"),
+            saltKeywords = listOf("ibuprofen", "paracetamol")
+        ),
+        IndianDrugEntry(
+            id = "ibuprofen",
+            canonicalSalts = listOf("ibuprofen"),
+            compositionDisplay = "Ibuprofen",
+            knownBrands = listOf("brufen", "ibugesic", "ibuprofen"),
+            saltKeywords = listOf("ibuprofen")
+        ),
+        IndianDrugEntry(
+            id = "tramadol_para",
+            canonicalSalts = listOf("tramadol", "paracetamol"),
+            compositionDisplay = "Tramadol + Paracetamol",
+            knownBrands = listOf("ultracet", "tramasure plus", "dolowin tc", "calpol t", "tramazac p"),
+            saltKeywords = listOf("tramadol", "paracetamol")
+        ),
+        IndianDrugEntry(
+            id = "tramadol",
+            canonicalSalts = listOf("tramadol"),
+            compositionDisplay = "Tramadol",
+            knownBrands = listOf("tramazac", "contrimal", "domadol", "tramadol"),
+            saltKeywords = listOf("tramadol")
+        ),
+        IndianDrugEntry(
+            id = "paracetamol",
+            canonicalSalts = listOf("paracetamol"),
+            compositionDisplay = "Paracetamol",
+            knownBrands = listOf(
+                "dolo-650", "dolo 650", "dolo 500", "dolo", "crocin", "calpol",
+                "pacimol", "p-500", "p 500", "p-650", "p 650", "paracetamol", "acetaminophen"
+            ),
+            saltKeywords = listOf("paracetamol", "acetaminophen")
+        ),
+        IndianDrugEntry(
+            id = "diclofenac",
+            canonicalSalts = listOf("diclofenac"),
+            compositionDisplay = "Diclofenac",
+            knownBrands = listOf("voveran", "dynapar", "reactin", "diclofenac"),
+            saltKeywords = listOf("diclofenac")
+        ),
+        IndianDrugEntry(
+            id = "etoricoxib_thio",
+            canonicalSalts = listOf("etoricoxib", "thiocolchicoside"),
+            compositionDisplay = "Etoricoxib + Thiocolchicoside",
+            knownBrands = listOf("nucoxia mr", "etoshine mr", "retoz mr"),
+            saltKeywords = listOf("etoricoxib", "thiocolchicoside")
+        ),
+        IndianDrugEntry(
+            id = "etoricoxib",
+            canonicalSalts = listOf("etoricoxib"),
+            compositionDisplay = "Etoricoxib",
+            knownBrands = listOf("nucoxia", "etoshine", "etorica", "retoz", "etova", "etoricoxib"),
+            saltKeywords = listOf("etoricoxib")
+        ),
+        IndianDrugEntry(
+            id = "thiocolchicoside",
+            canonicalSalts = listOf("thiocolchicoside"),
+            compositionDisplay = "Thiocolchicoside",
+            knownBrands = listOf("myoril", "thiospas", "thioquest", "muscoril", "thiocolchicoside"),
+            saltKeywords = listOf("thiocolchicoside")
+        ),
+        IndianDrugEntry(
+            id = "naproxen_dom",
+            canonicalSalts = listOf("naproxen", "domperidone"),
+            compositionDisplay = "Naproxen + Domperidone",
+            knownBrands = listOf("naxdom", "napra-d", "napra d", "naprosyn-d", "xenadom"),
+            saltKeywords = listOf("naproxen", "domperidone")
+        ),
+        IndianDrugEntry(
+            id = "naproxen",
+            canonicalSalts = listOf("naproxen"),
+            compositionDisplay = "Naproxen",
+            knownBrands = listOf("naprosyn", "xenar", "naproxen"),
+            saltKeywords = listOf("naproxen")
+        ),
+
+        // --- Dermatology & Antifungals ---
+        IndianDrugEntry(
+            id = "isotretinoin",
+            canonicalSalts = listOf("isotretinoin"),
+            compositionDisplay = "Isotretinoin",
+            knownBrands = listOf("zitblow", "isotroin", "sotret", "tretiva", "acutret", "isobest", "isotretinoin"),
+            saltKeywords = listOf("isotretinoin")
+        ),
+        IndianDrugEntry(
+            id = "tretinoin",
+            canonicalSalts = listOf("tretinoin"),
+            compositionDisplay = "Tretinoin",
+            knownBrands = listOf("tretin", "retino-a", "retino a", "a-ret", "a ret", "revize", "tretinoin"),
+            saltKeywords = listOf("tretinoin")
+        ),
+        IndianDrugEntry(
+            id = "clobetasol_salicylic",
+            canonicalSalts = listOf("clobetasol", "salicylic acid"),
+            compositionDisplay = "Clobetasol Propionate + Salicylic Acid",
+            knownBrands = listOf(
+                "propysalic nf", "propysalic-nf", "propysalic soap", "propysalic",
+                "salibeta soap", "salibeta", "clobetamil", "halovate s"
+            ),
+            saltKeywords = listOf("clobetasol", "salicylic")
+        ),
+        IndianDrugEntry(
+            id = "salicylic_acid",
+            canonicalSalts = listOf("salicylic acid"),
+            compositionDisplay = "Salicylic Acid",
+            knownBrands = listOf("saslic face wash", "saslic", "salicylix wash", "salicylix", "salicylic", "acne aid"),
+            saltKeywords = listOf("salicylic")
+        ),
+        IndianDrugEntry(
+            id = "dew_soft",
+            canonicalSalts = listOf("gentle emollient cleanser"),
+            compositionDisplay = "Aloe Vera + Glycerin Gentle Emollient",
+            knownBrands = listOf("dew soft lotion", "dew soft", "dewsoft", "cetaphil", "moiz lotion", "moiz", "episof", "episoft"),
+            saltKeywords = listOf("aloe vera", "glycerin", "cetyl alcohol", "emollient")
+        ),
+        IndianDrugEntry(
+            id = "clindamycin",
+            canonicalSalts = listOf("clindamycin"),
+            compositionDisplay = "Clindamycin Phosphate",
+            knownBrands = listOf("clindac-a", "clindac a", "acnesol", "deriva cms", "clindamycin"),
+            saltKeywords = listOf("clindamycin")
+        ),
+        IndianDrugEntry(
+            id = "benzoyl_peroxide",
+            canonicalSalts = listOf("benzoyl peroxide"),
+            compositionDisplay = "Benzoyl Peroxide",
+            knownBrands = listOf("benzac ac", "benzac", "persol", "perobar", "benzoyl peroxide"),
+            saltKeywords = listOf("benzoyl peroxide")
+        ),
+        IndianDrugEntry(
+            id = "luliconazole",
+            canonicalSalts = listOf("luliconazole"),
+            compositionDisplay = "Luliconazole",
+            knownBrands = listOf("lulifin", "lulican", "lulibet", "lulimac", "luliconazole"),
+            saltKeywords = listOf("luliconazole")
+        ),
+        IndianDrugEntry(
+            id = "terbinafine",
+            canonicalSalts = listOf("terbinafine"),
+            compositionDisplay = "Terbinafine",
+            knownBrands = listOf("terbinaforce", "tyza", "sebifin", "zimig", "terbinafine"),
+            saltKeywords = listOf("terbinafine")
+        ),
+        IndianDrugEntry(
+            id = "mupirocin",
+            canonicalSalts = listOf("mupirocin"),
+            compositionDisplay = "Mupirocin",
+            knownBrands = listOf("t-bact", "t bact", "mupimet", "bactroban", "supirocin", "mupirocin"),
+            saltKeywords = listOf("mupirocin")
+        ),
+        IndianDrugEntry(
+            id = "ketoconazole",
+            canonicalSalts = listOf("ketoconazole"),
+            compositionDisplay = "Ketoconazole",
+            knownBrands = listOf("nizoral", "scalpe", "danfree", "ketomac", "ketoconazole"),
+            saltKeywords = listOf("ketoconazole")
+        ),
+        IndianDrugEntry(
+            id = "itraconazole",
+            canonicalSalts = listOf("itraconazole"),
+            compositionDisplay = "Itraconazole",
+            knownBrands = listOf("candiforce", "itaspor", "syntran", "itraconazole"),
+            saltKeywords = listOf("itraconazole")
+        ),
+        IndianDrugEntry(
+            id = "adapalene",
+            canonicalSalts = listOf("adapalene"),
+            compositionDisplay = "Adapalene",
+            knownBrands = listOf("adaferin", "deriva", "adiff", "adapalene"),
+            saltKeywords = listOf("adapalene")
+        ),
+
+        // --- Diabetes & Endocrinology / Thyroid ---
+        IndianDrugEntry(
+            id = "glimepiride_metformin",
+            canonicalSalts = listOf("glimepiride", "metformin"),
+            compositionDisplay = "Glimepiride + Metformin",
+            knownBrands = listOf(
+                "glycomet-gp 1", "glycomet gp 1", "glycomet-gp 2", "glycomet gp 2",
+                "glycomet-gp", "glycomet gp", "glimestar-m1", "glimestar m1",
+                "glimestar-m2", "glimestar m2", "amaryl m", "gemer", "gluconorm g"
+            ),
+            saltKeywords = listOf("glimepiride", "metformin")
+        ),
+        IndianDrugEntry(
+            id = "metformin",
+            canonicalSalts = listOf("metformin"),
+            compositionDisplay = "Metformin Hydrochloride",
+            knownBrands = listOf("glycomet", "glucophage", "cetapin", "obimet", "glyciphage", "metformin"),
+            saltKeywords = listOf("metformin")
+        ),
+        IndianDrugEntry(
+            id = "glimepiride",
+            canonicalSalts = listOf("glimepiride"),
+            compositionDisplay = "Glimepiride",
+            knownBrands = listOf("amaryl", "glimestar", "glimer", "zoryl", "glimepiride"),
+            saltKeywords = listOf("glimepiride")
+        ),
+        IndianDrugEntry(
+            id = "sitagliptin",
+            canonicalSalts = listOf("sitagliptin"),
+            compositionDisplay = "Sitagliptin",
+            knownBrands = listOf("januvia", "istavel", "zita", "sitaglyn", "sitagliptin"),
+            saltKeywords = listOf("sitagliptin")
+        ),
+        IndianDrugEntry(
+            id = "vildagliptin",
+            canonicalSalts = listOf("vildagliptin"),
+            compositionDisplay = "Vildagliptin",
+            knownBrands = listOf("galvus", "zomelis", "jalra", "vysov", "vildagliptin"),
+            saltKeywords = listOf("vildagliptin")
+        ),
+        IndianDrugEntry(
+            id = "empagliflozin",
+            canonicalSalts = listOf("empagliflozin"),
+            compositionDisplay = "Empagliflozin",
+            knownBrands = listOf("jardiance", "gibtulio", "empaone", "empagliflozin"),
+            saltKeywords = listOf("empagliflozin")
+        ),
+        IndianDrugEntry(
+            id = "dapagliflozin",
+            canonicalSalts = listOf("dapagliflozin"),
+            compositionDisplay = "Dapagliflozin",
+            knownBrands = listOf("forxiga", "udapa", "oxra", "dapagliflozin"),
+            saltKeywords = listOf("dapagliflozin")
+        ),
+        IndianDrugEntry(
+            id = "levothyroxine",
+            canonicalSalts = listOf("levothyroxine"),
+            compositionDisplay = "Levothyroxine Sodium",
+            knownBrands = listOf("thyronorm", "eltroxin", "thyrox", "levothyroxine"),
+            saltKeywords = listOf("levothyroxine", "thyroxine")
+        ),
+
+        // --- Cardiology, Antihypertensives, Lipids & Antiplatelets ---
+        IndianDrugEntry(
+            id = "telmisartan_hctz",
+            canonicalSalts = listOf("telmisartan", "hydrochlorothiazide"),
+            compositionDisplay = "Telmisartan + Hydrochlorothiazide",
+            knownBrands = listOf(
+                "telma-h", "telma h", "telsar-h", "telsar h",
+                "telmikind-h", "telmikind h", "tazloc-h", "telvas-h"
+            ),
+            saltKeywords = listOf("telmisartan", "hydrochlorothiazide")
+        ),
+        IndianDrugEntry(
+            id = "telmisartan_amlo",
+            canonicalSalts = listOf("telmisartan", "amlodipine"),
+            compositionDisplay = "Telmisartan + Amlodipine",
+            knownBrands = listOf(
+                "telma-am", "telma am", "telsar-a", "telsar a",
+                "telmikind-am", "telmikind am", "tazloc-am", "telvas-am"
+            ),
+            saltKeywords = listOf("telmisartan", "amlodipine")
+        ),
+        IndianDrugEntry(
+            id = "telmisartan",
+            canonicalSalts = listOf("telmisartan"),
+            compositionDisplay = "Telmisartan",
+            knownBrands = listOf("telma", "telsar", "telmikind", "tazloc", "telvas", "telmisartan"),
+            saltKeywords = listOf("telmisartan")
+        ),
+        IndianDrugEntry(
+            id = "amlodipine",
+            canonicalSalts = listOf("amlodipine"),
+            compositionDisplay = "Amlodipine",
+            knownBrands = listOf("amlong", "stamlo", "amlokind", "amlovas", "amlodipine"),
+            saltKeywords = listOf("amlodipine")
+        ),
+        IndianDrugEntry(
+            id = "atorvastatin",
+            canonicalSalts = listOf("atorvastatin"),
+            compositionDisplay = "Atorvastatin",
+            knownBrands = listOf("atorva", "lipitor", "tonact", "storvas", "atocor", "lipvas", "atorvastatin"),
+            saltKeywords = listOf("atorvastatin")
+        ),
+        IndianDrugEntry(
+            id = "rosuvastatin",
+            canonicalSalts = listOf("rosuvastatin"),
+            compositionDisplay = "Rosuvastatin",
+            knownBrands = listOf("rosuvas", "rozavel", "rosulip", "crestor", "razel", "rosuvastatin"),
+            saltKeywords = listOf("rosuvastatin")
+        ),
+        IndianDrugEntry(
+            id = "aspirin",
+            canonicalSalts = listOf("aspirin"),
+            compositionDisplay = "Aspirin",
+            knownBrands = listOf("ecosprin", "loprin", "disprin", "delisprin", "aspirin"),
+            saltKeywords = listOf("aspirin", "acetylsalicylic")
+        ),
+        IndianDrugEntry(
+            id = "clopidogrel",
+            canonicalSalts = listOf("clopidogrel"),
+            compositionDisplay = "Clopidogrel",
+            knownBrands = listOf("clopilet", "deplatt", "clopivas", "plavix", "clopidogrel"),
+            saltKeywords = listOf("clopidogrel")
+        ),
+        IndianDrugEntry(
+            id = "metoprolol",
+            canonicalSalts = listOf("metoprolol"),
+            compositionDisplay = "Metoprolol",
+            knownBrands = listOf("betaloc", "metolar", "seloken", "prolomet", "metoprolol"),
+            saltKeywords = listOf("metoprolol")
+        ),
+        IndianDrugEntry(
+            id = "losartan",
+            canonicalSalts = listOf("losartan"),
+            compositionDisplay = "Losartan",
+            knownBrands = listOf("losar", "repace", "losacar", "losartan"),
+            saltKeywords = listOf("losartan")
+        ),
+
+        // --- Respiratory, Allergy, Ophthalmology & ENT ---
+        IndianDrugEntry(
             id = "montelukast_levocet",
             canonicalSalts = listOf("montelukast", "levocetirizine"),
             compositionDisplay = "Montelukast + Levocetirizine",
-            knownBrands = listOf("montair lc", "montair-lc", "montek lc", "telekast l", "montina l"),
+            knownBrands = listOf("montair lc", "montair-lc", "montek lc", "montek-lc", "telekast l", "montina l"),
             saltKeywords = listOf("montelukast", "levocetirizine")
         ),
         IndianDrugEntry(
@@ -296,91 +810,165 @@ object PrescriptionParser {
             saltKeywords = listOf("cetirizine")
         ),
         IndianDrugEntry(
-            id = "metformin",
-            canonicalSalts = listOf("metformin"),
-            compositionDisplay = "Metformin Hydrochloride",
-            knownBrands = listOf("glycomet", "glucophage", "cetapin", "obimet", "glyciphage", "metformin"),
-            saltKeywords = listOf("metformin")
+            id = "bilastine",
+            canonicalSalts = listOf("bilastine"),
+            compositionDisplay = "Bilastine",
+            knownBrands = listOf("bilasure", "bilazap", "bilagra", "bilastine"),
+            saltKeywords = listOf("bilastine")
         ),
         IndianDrugEntry(
-            id = "atorvastatin",
-            canonicalSalts = listOf("atorvastatin"),
-            compositionDisplay = "Atorvastatin",
-            knownBrands = listOf("atorva", "lipitor", "tonact", "storvas", "atocor", "lipvas", "atorvastatin"),
-            saltKeywords = listOf("atorvastatin")
+            id = "fexofenadine",
+            canonicalSalts = listOf("fexofenadine"),
+            compositionDisplay = "Fexofenadine",
+            knownBrands = listOf("allegra", "fexova", "altiva", "histafree", "fexofenadine"),
+            saltKeywords = listOf("fexofenadine")
         ),
         IndianDrugEntry(
-            id = "paracetamol",
-            canonicalSalts = listOf("paracetamol"),
-            compositionDisplay = "Paracetamol",
+            id = "budesonide",
+            canonicalSalts = listOf("budesonide"),
+            compositionDisplay = "Budesonide",
+            knownBrands = listOf("budecort", "derinide", "pulmicort", "budesonide"),
+            saltKeywords = listOf("budesonide")
+        ),
+        IndianDrugEntry(
+            id = "salbutamol",
+            canonicalSalts = listOf("salbutamol"),
+            compositionDisplay = "Salbutamol",
+            knownBrands = listOf("asthalin", "salbair", "ventolin", "salbutamol"),
+            saltKeywords = listOf("salbutamol", "albuterol")
+        ),
+        IndianDrugEntry(
+            id = "moxifloxacin",
+            canonicalSalts = listOf("moxifloxacin"),
+            compositionDisplay = "Moxifloxacin",
+            knownBrands = listOf("milflox", "moxicip", "vigamox", "moxigram", "moxifloxacin"),
+            saltKeywords = listOf("moxifloxacin")
+        ),
+        IndianDrugEntry(
+            id = "carboxymethylcellulose",
+            canonicalSalts = listOf("carboxymethylcellulose"),
+            compositionDisplay = "Carboxymethylcellulose Sodium",
             knownBrands = listOf(
-                "dolo", "dolo 650", "dolo-650", "crocin", "calpol",
-                "pacimol", "p 500", "p-500", "p 650", "p-650", "paracetamol", "acetaminophen"
+                "refresh tears", "refresh liquigel", "lubistar",
+                "add tears", "tears naturale", "carboxymethylcellulose"
             ),
-            saltKeywords = listOf("paracetamol", "acetaminophen")
+            saltKeywords = listOf("carboxymethylcellulose")
         ),
         IndianDrugEntry(
-            id = "omeprazole",
-            canonicalSalts = listOf("omeprazole"),
-            compositionDisplay = "Omeprazole",
-            knownBrands = listOf("omez", "ocid", "omeprazole"),
-            saltKeywords = listOf("omeprazole")
+            id = "xylometazoline",
+            canonicalSalts = listOf("xylometazoline"),
+            compositionDisplay = "Xylometazoline Hydrochloride",
+            knownBrands = listOf("otrivin paediatric", "otrivin", "nasivion", "otrinoz", "xylometazoline"),
+            saltKeywords = listOf("xylometazoline")
         ),
         IndianDrugEntry(
-            id = "rabeprazole",
-            canonicalSalts = listOf("rabeprazole"),
-            compositionDisplay = "Rabeprazole",
-            knownBrands = listOf("razo", "rabeloc", "rabicip", "cyra", "rabeprazole"),
-            saltKeywords = listOf("rabeprazole")
+            id = "betahistine",
+            canonicalSalts = listOf("betahistine"),
+            compositionDisplay = "Betahistine",
+            knownBrands = listOf("vertin", "betavert", "gidin", "betahistine"),
+            saltKeywords = listOf("betahistine")
+        ),
+
+        // --- Neurology & Psychiatry ---
+        IndianDrugEntry(
+            id = "pregabalin",
+            canonicalSalts = listOf("pregabalin"),
+            compositionDisplay = "Pregabalin",
+            knownBrands = listOf("pregalin", "lyrica", "pregabid", "maxgalin", "nervijen", "pregabalin"),
+            saltKeywords = listOf("pregabalin")
         ),
         IndianDrugEntry(
-            id = "ibuprofen_para",
-            canonicalSalts = listOf("ibuprofen", "paracetamol"),
-            compositionDisplay = "Ibuprofen + Paracetamol",
-            knownBrands = listOf("combiflam", "ibugesic plus", "flexon"),
-            saltKeywords = listOf("ibuprofen", "paracetamol")
+            id = "amitriptyline",
+            canonicalSalts = listOf("amitriptyline"),
+            compositionDisplay = "Amitriptyline",
+            knownBrands = listOf("tryptomer", "amitone", "sarotena", "eliwel", "amitriptyline"),
+            saltKeywords = listOf("amitriptyline")
         ),
         IndianDrugEntry(
-            id = "ibuprofen",
-            canonicalSalts = listOf("ibuprofen"),
-            compositionDisplay = "Ibuprofen",
-            knownBrands = listOf("brufen", "ibugesic", "ibuprofen"),
-            saltKeywords = listOf("ibuprofen")
+            id = "escitalopram",
+            canonicalSalts = listOf("escitalopram"),
+            compositionDisplay = "Escitalopram",
+            knownBrands = listOf("nexito", "cipralex", "stalopam", "feliz s", "escitalopram"),
+            saltKeywords = listOf("escitalopram")
         ),
         IndianDrugEntry(
-            id = "diclofenac",
-            canonicalSalts = listOf("diclofenac"),
-            compositionDisplay = "Diclofenac",
-            knownBrands = listOf("voveran", "dynapar", "diclofenac"),
-            saltKeywords = listOf("diclofenac")
+            id = "clonazepam",
+            canonicalSalts = listOf("clonazepam"),
+            compositionDisplay = "Clonazepam",
+            knownBrands = listOf("clonotril", "petril", "rivotril", "zapiz", "clonazepam"),
+            saltKeywords = listOf("clonazepam")
         ),
         IndianDrugEntry(
-            id = "levothyroxine",
-            canonicalSalts = listOf("levothyroxine"),
-            compositionDisplay = "Levothyroxine Sodium",
-            knownBrands = listOf("thyronorm", "eltroxin", "thyrox", "levothyroxine"),
-            saltKeywords = listOf("levothyroxine", "thyroxine")
+            id = "duloxetine",
+            canonicalSalts = listOf("duloxetine"),
+            compositionDisplay = "Duloxetine",
+            knownBrands = listOf("duzela", "symbal", "dulane", "cymbalta", "duloxetine"),
+            saltKeywords = listOf("duloxetine")
+        ),
+
+        // --- Vitamins, Hematology, Gynecology, Urology & Rheumatology ---
+        IndianDrugEntry(
+            id = "calcium_vitd3",
+            canonicalSalts = listOf("calcium", "cholecalciferol"),
+            compositionDisplay = "Calcium + Cholecalciferol",
+            knownBrands = listOf("shelcal 500", "shelcal", "gemcal", "cipcal", "calcimax", "ostocalcium"),
+            saltKeywords = listOf("calcium", "cholecalciferol", "vitamin d3", "vit d3")
         ),
         IndianDrugEntry(
-            id = "clindamycin",
-            canonicalSalts = listOf("clindamycin"),
-            compositionDisplay = "Clindamycin Phosphate",
-            knownBrands = listOf("clindac a", "clindac-a", "acnesol", "deriva cms", "clindamycin"),
-            saltKeywords = listOf("clindamycin")
+            id = "cholecalciferol",
+            canonicalSalts = listOf("cholecalciferol"),
+            compositionDisplay = "Cholecalciferol",
+            knownBrands = listOf("uprise-d3", "uprise d3", "calcirol", "arachitol", "d-rise", "tayo", "cholecalciferol"),
+            saltKeywords = listOf("cholecalciferol", "vitamin d3", "vit d3")
         ),
         IndianDrugEntry(
-            id = "benzoyl_peroxide",
-            canonicalSalts = listOf("benzoyl peroxide"),
-            compositionDisplay = "Benzoyl Peroxide",
-            knownBrands = listOf("benzac", "persol", "perobar", "benzoyl peroxide"),
-            saltKeywords = listOf("benzoyl peroxide")
+            id = "ferrous_ascorbate_folic",
+            canonicalSalts = listOf("ferrous ascorbate", "folic acid"),
+            compositionDisplay = "Ferrous Ascorbate + Folic Acid",
+            knownBrands = listOf("orofer-xt", "orofer xt", "autrin", "dexorange", "livogen", "hemfer", "feronia-xt"),
+            saltKeywords = listOf("ferrous ascorbate", "folic acid")
         ),
         IndianDrugEntry(
-            id = "cephalexin",
-            canonicalSalts = listOf("cephalexin"),
-            compositionDisplay = "Cephalexin",
-            knownBrands = listOf("phexin", "sporidex", "ceff", "cephalexin", "cefalexin"),
-            saltKeywords = listOf("cephalexin", "cefalexin")
+            id = "methylcobalamin",
+            canonicalSalts = listOf("methylcobalamin"),
+            compositionDisplay = "Methylcobalamin",
+            knownBrands = listOf("methycobal", "nurokind", "neurobion", "mecobal", "methylcobalamin"),
+            saltKeywords = listOf("methylcobalamin", "mecobalamin")
+        ),
+        IndianDrugEntry(
+            id = "folic_acid",
+            canonicalSalts = listOf("folic acid"),
+            compositionDisplay = "Folic Acid",
+            knownBrands = listOf("folvite", "fol-5", "fol 5", "folsafe", "folic acid"),
+            saltKeywords = listOf("folic acid")
+        ),
+        IndianDrugEntry(
+            id = "tamsulosin",
+            canonicalSalts = listOf("tamsulosin"),
+            compositionDisplay = "Tamsulosin",
+            knownBrands = listOf("urimax", "veltam", "contiflo", "flomax", "tamsulosin"),
+            saltKeywords = listOf("tamsulosin")
+        ),
+        IndianDrugEntry(
+            id = "febuxostat",
+            canonicalSalts = listOf("febuxostat"),
+            compositionDisplay = "Febuxostat",
+            knownBrands = listOf("febustat", "zurig", "febutaz", "foxstat", "febuxostat"),
+            saltKeywords = listOf("febuxostat")
+        ),
+        IndianDrugEntry(
+            id = "deflazacort",
+            canonicalSalts = listOf("deflazacort"),
+            compositionDisplay = "Deflazacort",
+            knownBrands = listOf("defcort", "enzocort", "dezacor", "orthocort", "deflazacort"),
+            saltKeywords = listOf("deflazacort")
+        ),
+        IndianDrugEntry(
+            id = "tranexamic_acid",
+            canonicalSalts = listOf("tranexamic acid"),
+            compositionDisplay = "Tranexamic Acid",
+            knownBrands = listOf("pause", "texakind", "trapic", "trenaxa", "tranexamic acid"),
+            saltKeywords = listOf("tranexamic acid", "tranexamic")
         )
     )
 
@@ -389,21 +977,60 @@ object PrescriptionParser {
         "paracetamol ip" to "paracetamol",
         "amoxycillin" to "amoxicillin",
         "amoxicillin trihydrate" to "amoxicillin",
+        "amoxycillin trihydrate" to "amoxicillin",
         "potassium clavulanate" to "clavulanate",
         "clavulanic acid" to "clavulanate",
+        "clavulanic" to "clavulanate",
         "cefpodoxime proxetil" to "cefpodoxime",
+        "proxetil" to "cefpodoxime",
         "pantoprazole sodium" to "pantoprazole",
+        "rabeprazole sodium" to "rabeprazole",
         "clobetasol propionate" to "clobetasol",
         "metformin hydrochloride" to "metformin",
         "metformin hcl" to "metformin",
         "levothyroxine sodium" to "levothyroxine",
+        "thyroxine" to "levothyroxine",
         "cefalexin" to "cephalexin",
         "clindamycin phosphate" to "clindamycin",
         "cetirizine dihydrochloride" to "cetirizine",
+        "cetirizine hydrochloride" to "cetirizine",
         "cetirizine hcl" to "cetirizine",
         "levocetirizine dihydrochloride" to "levocetirizine",
-        "atorvastatin calcium" to "atorvastatin"
+        "atorvastatin calcium" to "atorvastatin",
+        "rosuvastatin calcium" to "rosuvastatin",
+        "amlodipine besilate" to "amlodipine",
+        "amlodipine besylate" to "amlodipine",
+        "diclofenac sodium" to "diclofenac",
+        "naproxen sodium" to "naproxen",
+        "montelukast sodium" to "montelukast",
+        "vitamin d3" to "cholecalciferol",
+        "vit d3" to "cholecalciferol",
+        "mecobalamin" to "methylcobalamin",
+        "albuterol" to "salbutamol",
+        "acetylsalicylic acid" to "aspirin",
+        "aloe vera" to "gentle emollient cleanser",
+        "glycerin" to "gentle emollient cleanser",
+        "emollient" to "gentle emollient cleanser"
     )
+
+    // Pre-grouped aliases by canonical salt for fast O(1) lookup
+    private val aliasesByCanonicalSalt: Map<String, List<String>> = buildMap {
+        val grouped = mutableMapOf<String, MutableList<String>>()
+        for ((alias, canonical) in saltAliases) {
+            grouped.getOrPut(canonical) { mutableListOf() }.add(normalizeForSearch(alias))
+        }
+        for ((k, v) in grouped) {
+            put(k, v.distinct())
+        }
+    }
+
+    private val allCanonicalSaltKeywords: Set<String> = buildSet {
+        for (entry in indianDrugCatalog) {
+            addAll(entry.canonicalSalts)
+            addAll(entry.normalizedSaltKeywords)
+        }
+        addAll(saltAliases.keys.map { normalizeForSearch(it) })
+    }
 
     fun parse(
         rawText: String,
@@ -425,7 +1052,7 @@ object PrescriptionParser {
 
         // Group continuation lines (e.g., medication name on line 1, "1-0-1 after food x 5 days" on line 2)
         val candidateBlocks = groupMedicationBlocks(cleanedLines)
-        val drafts = candidateBlocks.mapNotNull { block ->
+        val drafts = candidateBlocks.flatMap { block ->
             parseBlock(block, timeSlots)
         }
 
@@ -455,7 +1082,7 @@ object PrescriptionParser {
 
     /**
      * Offline triangulation engine: matches printed medicine strip OCR text against a parsed
-     * prescription draft using fuzzy brand matching + Indian generic salt lookup + strength checks.
+     * prescription draft using scoped per-strip block matching + Indian generic salt lookup + strength checks.
      */
     fun triangulateOfflineWithStripText(
         draft: ParsedPrescriptionDraft,
@@ -478,15 +1105,26 @@ object PrescriptionParser {
             )
         }
 
-        val stripSegments = segmentStripOcr(cleanedStrip)
+        val stripBlocks = parseStripBlocks(cleanedStrip)
         val primaryStripPhoto = stripFrontPath?.takeIf { it.isNotBlank() }
             ?: stripBackPath?.takeIf { it.isNotBlank() }
 
-        val updatedMeds = draft.medications.map { med ->
-            triangulateSingleMedication(
+        // First pass: resolve all clean exact/substitute matches so FDC mismatch checks never steal another med's matched strip
+        val cleanMatchedBlockIndices = mutableSetOf<Int>()
+        val firstPassResults = draft.medications.map { med ->
+            val match = findCleanStripMatch(med, stripBlocks)
+            if (match != null) {
+                cleanMatchedBlockIndices.add(match.block.index)
+            }
+            med to match
+        }
+
+        val updatedMeds = firstPassResults.map { (med, cleanMatch) ->
+            applyTriangulationMatch(
                 med = med,
-                stripSegments = stripSegments,
-                fullStripText = cleanedStrip,
+                cleanMatch = cleanMatch,
+                stripBlocks = stripBlocks,
+                cleanMatchedBlockIndices = cleanMatchedBlockIndices,
                 primaryStripPhoto = primaryStripPhoto
             )
         }
@@ -517,6 +1155,23 @@ object PrescriptionParser {
             strengths.size == 1 -> strengths.first().rawText
             else -> strengths.take(3).joinToString(" + ") { it.rawText }
         }
+    }
+
+    fun isHighDoseWeeklyDrug(name: String, composition: String = "", dosage: String = ""): Boolean {
+        val combined = "$name $composition $dosage".lowercase(Locale.US)
+        val isVitD60k = (combined.contains("60000") || combined.contains("60,000") || Regex("""\b60\s*k\b""").containsMatchIn(combined)) &&
+            (combined.contains("cholecalciferol") || combined.contains("d3") || combined.contains("uprise") || combined.contains("calcirol") || combined.contains("arachitol") || combined.contains("vitamin d"))
+        val isFluconazole150 = (combined.contains("fluconazole") || combined.contains("forcan") || combined.contains("fluka") || combined.contains("zocon")) &&
+            Regex("""\b150\b""").containsMatchIn(combined)
+        val isAlendronate70 = (combined.contains("alendronate") || combined.contains("osteofos")) &&
+            Regex("""\b70\b""").containsMatchIn(combined)
+        return isVitD60k || isFluconazole150 || isAlendronate70
+    }
+
+    fun isNarrowTherapeuticIndexDrug(text: String): Boolean {
+        val lower = text.lowercase(Locale.US)
+        return listOf("levothyroxine", "thyroxine", "thyronorm", "eltroxin", "warfarin", "phenytoin", "carbamazepine", "digoxin", "lithium")
+            .any { lower.contains(it) }
     }
 
     /**
@@ -566,10 +1221,29 @@ object PrescriptionParser {
             }
         }
 
-        // 2. Quantity-to-duration math conflict & mismatch alerts
+        // 2. Clinical spacing interaction checks (e.g., Levothyroxine + Calcium/Iron >= 4h apart)
+        val hasLevothyroxine = saltToMeds.containsKey("levothyroxine")
+        if (hasLevothyroxine) {
+            val interactingMinerals = listOfNotNull(
+                saltToMeds["calcium"]?.firstOrNull()?.name,
+                saltToMeds["ferrous ascorbate"]?.firstOrNull()?.name,
+                saltToMeds["iron"]?.firstOrNull()?.name
+            ).distinct()
+            if (interactingMinerals.isNotEmpty()) {
+                val thyroName = saltToMeds["levothyroxine"]?.firstOrNull()?.name ?: "Levothyroxine"
+                alerts.add(
+                    "Spacing interaction: Take $thyroName on an empty stomach and keep at least 4 hours apart from ${interactingMinerals.joinToString(" & ")} for proper absorption."
+                )
+            }
+        }
+
+        // 3. Quantity-to-duration math conflict & mismatch alerts
         for (med in meds) {
-            if (med.verificationStatus == VerificationStatus.MISMATCH_ALERT && med.verificationNote.isNotBlank()) {
-                alerts.add("${med.name}: ${med.verificationNote}")
+            if (med.verificationStatus == VerificationStatus.MISMATCH_ALERT) {
+                val note = med.verificationNote.ifBlank {
+                    "Medicine strip mismatch detected — confirm with pharmacist before taking."
+                }
+                alerts.add("${med.name}: $note")
             }
 
             val qty = med.totalQuantity
@@ -601,12 +1275,33 @@ object PrescriptionParser {
     }
 
     // -------------------------------------------------------------------------
-    // Offline Triangulation Helpers
+    // Offline Triangulation Helpers (Scoped Per-Strip Blocks)
     // -------------------------------------------------------------------------
 
-    private data class StripSegment(
-        val text: String,
-        val normalized: String
+    private data class StripBlock(
+        val index: Int,
+        val rawText: String,
+        val normalized: String,
+        val paddedNormalized: String,
+        val cleanLines: List<String>,
+        val brandHeaderLine: String,
+        val brandHeaderNormalized: String,
+        val brandHeaderPadded: String,
+        val compositionLine: String?,
+        val cleanedComposition: String,
+        val detectedEntry: IndianDrugEntry?,
+        val canonicalSalts: Set<String>,
+        val detectedBrand: String,
+        val strengths: List<StrengthValue>,
+        val isCutStripFoil: Boolean
+    )
+
+    private data class StripMatchCandidate(
+        val block: StripBlock,
+        val isExactBrandMatch: Boolean,
+        val dispensedBrand: String,
+        val composition: String,
+        val compositionMismatchMessage: String? = null
     )
 
     private data class StrengthValue(
@@ -615,7 +1310,15 @@ object PrescriptionParser {
         val rawText: String
     )
 
-    private fun segmentStripOcr(stripOcrText: String): List<StripSegment> {
+    private fun isStripNoiseLine(line: String): Boolean {
+        val trimmed = line.trim()
+        if (trimmed.isBlank()) return true
+        // Lines with no ASCII letters (e.g. Devanagari regulatory cautions or pure symbols/numbers)
+        if (!trimmed.any { it in 'A'..'Z' || it in 'a'..'z' }) return true
+        return stripNoiseRegex.containsMatchIn(trimmed)
+    }
+
+    private fun parseStripBlocks(stripOcrText: String): List<StripBlock> {
         val rawBlocks = stripOcrText
             .replace("\r\n", "\n")
             .replace("\r", "\n")
@@ -623,159 +1326,441 @@ object PrescriptionParser {
             .map { it.trim() }
             .filter { it.isNotBlank() }
 
-        val segments = mutableListOf<StripSegment>()
-        for (block in rawBlocks) {
-            val lines = block.lines().map { it.trim() }.filter { it.isNotBlank() }
-            segments.add(StripSegment(block, normalizeForSearch(block)))
-            if (lines.size > 1) {
-                // Also add sliding 2-line windows & individual lines so multi-strip single-block OCR isolates each strip's strength
-                for (i in lines.indices) {
-                    segments.add(StripSegment(lines[i], normalizeForSearch(lines[i])))
-                    if (i + 1 < lines.size) {
-                        val pair = "${lines[i]} ${lines[i + 1]}"
-                        segments.add(StripSegment(pair, normalizeForSearch(pair)))
-                    }
+        val parsed = mutableListOf<StripBlock>()
+        for (rawBlock in rawBlocks) {
+            val cleanLines = rawBlock.lines()
+                .map { it.trim().replace(Regex("\\s+"), " ") }
+                .filter { it.isNotBlank() && !isStripNoiseLine(it) }
+            if (cleanLines.isEmpty()) continue
+
+            val firstLine = cleanLines.first()
+            val startsWithEllipsis = firstLine.startsWith("...") || firstLine.startsWith("…")
+
+            val brandHeaderLine: String
+            val rawCompositionLine: String?
+            val isCutStripFoil: Boolean
+
+            if (startsWithEllipsis) {
+                isCutStripFoil = true
+                brandHeaderLine = ""
+                rawCompositionLine = firstLine
+            } else if (cleanLines.size == 1) {
+                val singleLooksLikeComp = looksLikePureCompositionLine(firstLine)
+                if (singleLooksLikeComp) {
+                    isCutStripFoil = true
+                    brandHeaderLine = ""
+                    rawCompositionLine = firstLine
+                } else {
+                    isCutStripFoil = false
+                    brandHeaderLine = firstLine
+                    rawCompositionLine = null
+                }
+            } else {
+                isCutStripFoil = false
+                brandHeaderLine = firstLine
+                rawCompositionLine = findPrintedCompositionLine(
+                    lines = cleanLines.drop(1),
+                    brandHeaderLine = brandHeaderLine,
+                    targetEntry = null
+                ) ?: cleanLines.drop(1).firstOrNull { line ->
+                    extractStrengthValues(line).isNotEmpty() ||
+                        line.contains("+") ||
+                        line.contains("&") ||
+                        compositionFormMarkerRegex.containsMatchIn(line)
                 }
             }
+
+            val normFull = normalizeForSearch(cleanLines.joinToString(" "))
+            val paddedFull = " $normFull "
+            val normHeader = normalizeForSearch(brandHeaderLine)
+            val paddedHeader = if (normHeader.isNotBlank()) " $normHeader " else ""
+
+            // Resolve drug entry from printed composition line FIRST (ground truth), then brand header
+            val entryFromComp = rawCompositionLine?.let { lookupDrugEntryByText(it) }
+            val entryFromHeader = if (brandHeaderLine.isNotBlank()) lookupDrugEntryByText(brandHeaderLine) else null
+            val detectedEntry = entryFromComp ?: entryFromHeader ?: lookupDrugEntryByText(cleanLines.joinToString(" "))
+
+            val refinedCompLine = rawCompositionLine ?: findPrintedCompositionLine(
+                lines = cleanLines,
+                brandHeaderLine = brandHeaderLine,
+                targetEntry = detectedEntry
+            )
+
+            val cleanedComposition = cleanPrintedCompositionLine(refinedCompLine, detectedEntry)
+            val canonicalSalts: Set<String> = when {
+                detectedEntry != null -> detectedEntry.canonicalSaltSet
+                cleanedComposition.isNotBlank() -> extractSaltsFromComposition(cleanedComposition).toSet()
+                else -> emptySet()
+            }
+
+            val detectedBrand = if (brandHeaderLine.isNotBlank()) {
+                extractBrandFromHeaderLine(brandHeaderLine, detectedEntry)
+            } else {
+                ""
+            }
+
+            // Prefer strengths from composition line (ground truth), falling back to brand header line
+            val compStrengths = refinedCompLine?.let { extractStrengthValues(it) }.orEmpty()
+            val headerStrengths = if (brandHeaderLine.isNotBlank()) extractStrengthValues(brandHeaderLine) else emptyList()
+            val strengths = compStrengths.ifEmpty { headerStrengths }
+
+            parsed.add(
+                StripBlock(
+                    index = parsed.size,
+                    rawText = rawBlock,
+                    normalized = normFull,
+                    paddedNormalized = paddedFull,
+                    cleanLines = cleanLines,
+                    brandHeaderLine = brandHeaderLine,
+                    brandHeaderNormalized = normHeader,
+                    brandHeaderPadded = paddedHeader,
+                    compositionLine = refinedCompLine,
+                    cleanedComposition = cleanedComposition,
+                    detectedEntry = detectedEntry,
+                    canonicalSalts = canonicalSalts,
+                    detectedBrand = detectedBrand,
+                    strengths = strengths,
+                    isCutStripFoil = isCutStripFoil
+                )
+            )
         }
-        return segments.distinctBy { it.text }
+        return parsed
     }
 
-    private fun triangulateSingleMedication(
+    private fun looksLikePureCompositionLine(line: String): Boolean {
+        if (line.startsWith("...") || line.startsWith("…")) return true
+        val norm = normalizeForSearch(line)
+        val padded = " $norm "
+        val hasFormMarker = compositionFormMarkerRegex.containsMatchIn(line)
+        val hasSaltWord = allCanonicalSaltKeywords.any { kw -> kw.length >= 4 && padded.contains(" $kw ") }
+        if (hasSaltWord && (hasFormMarker || extractStrengthValues(line).isNotEmpty())) {
+            // Make sure it's not an ALL-CAPS brand header like "MONTAIR LC 10 mg + 5 mg"
+            val isAllCapsBrand = isAllCapsBrandHeader(line)
+            if (!isAllCapsBrand) return true
+        }
+        return false
+    }
+
+    private fun isAllCapsBrandHeader(line: String): Boolean {
+        val letters = line.filter { it.isLetter() }
+        if (letters.isEmpty()) return false
+        // Exclude unit letters like mg/mcg/ml/w/v when checking uppercase brand header
+        val withoutUnits = line
+            .replace(comboDosageRegex, " ")
+            .replace(dosageRegex, " ")
+            .replace(Regex("""\b(?:w/w|w/v|v/v|ip|usp|bp)\b""", RegexOption.IGNORE_CASE), " ")
+        val coreLetters = withoutUnits.filter { it.isLetter() }
+        return coreLetters.isNotEmpty() && coreLetters.all { it.isUpperCase() }
+    }
+
+    private fun findPrintedCompositionLine(
+        lines: List<String>,
+        brandHeaderLine: String,
+        targetEntry: IndianDrugEntry?
+    ): String? {
+        val brandNorm = normalizeForSearch(
+            brandHeaderLine
+                .replace(comboDosageRegex, "")
+                .replace(dosageRegex, "")
+        )
+
+        // Priority 1: Non-brand-header line with targetEntry salt keywords (with or without strength — supports lotions!)
+        if (targetEntry != null) {
+            for (line in lines) {
+                if (isSameAsBrandHeader(line, brandNorm, targetEntry)) continue
+                val padded = " ${normalizeForSearch(line)} "
+                val hasSalt = targetEntry.normalizedSaltKeywords.any { kw -> padded.contains(" $kw ") } ||
+                    targetEntry.canonicalSalts.any { salt -> matchesSaltInPaddedText(salt, padded) }
+                if (hasSalt) return line
+            }
+        }
+
+        // Priority 2: Non-brand-header line that has strength/concentration OR "+"/"&" OR pharmaceutical form marker
+        // Works for BOTH catalog and non-catalog single-salt drugs (e.g. "Folic Acid 5 mg Tablets IP", "Aspirin 75 mg Tablets IP")
+        for (line in lines) {
+            if (isSameAsBrandHeader(line, brandNorm, targetEntry)) continue
+            val hasStrength = extractStrengthValues(line).isNotEmpty()
+            val hasFormOrCombo = compositionFormMarkerRegex.containsMatchIn(line) ||
+                line.contains("+") ||
+                line.contains("&")
+            if (hasStrength || hasFormOrCombo) {
+                return line
+            }
+        }
+
+        return null
+    }
+
+    private fun isSameAsBrandHeader(line: String, brandNorm: String, targetEntry: IndianDrugEntry?): Boolean {
+        if (line.startsWith("...") || line.startsWith("…")) return false
+        val lineNoDosage = normalizeForSearch(
+            line.replace(comboDosageRegex, "").replace(dosageRegex, "")
+        )
+        if (brandNorm.isNotBlank() && lineNoDosage == brandNorm) return true
+        // Skip ALL-CAPS brand headers (e.g., "MONTAIR LC 10 mg + 5 mg", "PANTOCID DSR 40 mg + 30 mg")
+        // unless the line contains a known pharmaceutical form word like Tablets/Capsules/IP
+        if (isAllCapsBrandHeader(line) && !compositionFormMarkerRegex.containsMatchIn(line)) {
+            val padded = " ${normalizeForSearch(line)} "
+            val hasExplicitSalt = targetEntry?.normalizedSaltKeywords?.any { padded.contains(" $it ") } == true
+            if (!hasExplicitSalt) return true
+        }
+        return false
+    }
+
+    private fun cleanPrintedCompositionLine(rawLine: String?, targetEntry: IndianDrugEntry?): String {
+        if (rawLine.isNullOrBlank()) return ""
+        var cleaned = rawLine
+            .replace("…", " ")
+            .replace(Regex("""^\.+\s*"""), "")
+            .replace(compositionFormStripRegex, " ")
+            .replace(Regex("""\s*\+\s*"""), " + ")
+            .replace(Regex("""\s*&\s*"""), " + ")
+            .replace(Regex("""\s+"""), " ")
+            .trim(' ', '-', '–', ':', ',', '.', ';', '+')
+
+        // Remove duplicate trailing "Lotion" if printed twice (e.g. "Gentle Emollient Lotion Lotion IP")
+        cleaned = cleaned.replace(Regex("""\b(lotion)\s+\1\b""", RegexOption.IGNORE_CASE), "$1")
+
+        // If a cut blister foil truncated "Cefpodoxime" leaving only "PROXETIL 200 mg + ...", restore the full generic name
+        if (Regex("""\bproxetil\b""", RegexOption.IGNORE_CASE).containsMatchIn(cleaned) &&
+            !cleaned.contains("cefpodoxime", ignoreCase = true)
+        ) {
+            cleaned = cleaned.replace(Regex("""\bproxetil\b""", RegexOption.IGNORE_CASE), "Cefpodoxime Proxetil")
+        }
+
+        if (cleaned.length !in 3..130) {
+            return targetEntry?.compositionDisplay.orEmpty()
+        }
+        return cleaned
+    }
+
+    private fun extractBrandFromHeaderLine(brandHeaderLine: String, entry: IndianDrugEntry?): String {
+        val headerNorm = normalizeForSearch(brandHeaderLine)
+        val headerPadded = " $headerNorm "
+
+        // First clean the printed header line directly (strips dosage, preserves authentic brand text like "Pan-40", "Glimestar-M1", "Montek LC")
+        val strippedHeader = brandHeaderLine
+            .replace(comboDosageRegex, "")
+            .replace(dosageRegex, "")
+            .replace(trailingFormOrPharmacopoeiaForBrandRegex, "")
+            .trim(' ', '-', '–', ':', ',', '.', ';', '+', '/')
+            .replace(Regex("\\s+"), " ")
+
+        if (strippedHeader.length in 2..36) {
+            return formatBrandTitle(strippedHeader)
+        }
+
+        // Fallback to matched catalog brand
+        if (entry != null) {
+            val matched = entry.normalizedBrands.firstOrNull { (_, normBrand) ->
+                headerPadded.contains(" $normBrand ")
+            }
+            if (matched != null) return formatBrandTitle(matched.first)
+        }
+        return strippedHeader.takeIf { it.length in 2..36 }.orEmpty()
+    }
+
+    private fun findCleanStripMatch(
         med: DraftMedication,
-        stripSegments: List<StripSegment>,
-        fullStripText: String,
-        primaryStripPhoto: String?
-    ): DraftMedication {
+        stripBlocks: List<StripBlock>
+    ): StripMatchCandidate? {
         val rxName = med.prescribedName.ifBlank { med.name }.trim()
         val rxNorm = normalizeForSearch(rxName)
         val rxTokens = tokenizeMeaningful(rxName)
         val rxEntry = lookupDrugEntryByText(
             listOfNotNull(rxName, med.name, med.genericComposition.takeIf { it.isNotBlank() }).joinToString(" ")
         )
+        val rxSalts = rxEntry?.canonicalSaltSet
+            ?: med.genericComposition.takeIf { it.isNotBlank() }?.let { extractSaltsFromComposition(it).toSet() }
+            ?: emptySet()
         val rxStrengths = extractStrengthValues("${med.dosage} $rxName")
 
-        // Prefer smaller/more focused segments first so strength checks stay tightly scoped to the matched strip
-        val sortedSegments = stripSegments.sortedBy { it.text.length }
+        // Order blocks preferring strength matches as a tie-breaker (for multi-strength same-salt prescriptions)
+        val orderedBlocks = if (rxStrengths.isNotEmpty()) {
+            stripBlocks.sortedBy { block ->
+                if (checkStrengthConflict(rxStrengths, block.strengths) == null) 0 else 1
+            }
+        } else {
+            stripBlocks
+        }
 
-        // Pass 1: Exact or fuzzy brand name match
-        var matchedSegment: StripSegment? = null
-        var isExactBrandMatch = false
-        var matchedDispensedBrand = ""
-        var matchedComposition = ""
-        var compositionMismatchMessage: String? = null
+        // Pass 1: Exact or fuzzy brand match against the strip's BRAND HEADER LINE, with compatible salts!
+        for (block in orderedBlocks) {
+            if (block.brandHeaderNormalized.isBlank()) continue
+            if (!matchesBrandName(rxNorm, rxTokens, block.brandHeaderNormalized, block.brandHeaderPadded)) continue
 
-        for (seg in sortedSegments) {
-            if (matchesBrandName(rxNorm, rxTokens, seg.normalized)) {
-                matchedSegment = seg
-                isExactBrandMatch = true
-                matchedDispensedBrand = extractBrandFromSegment(seg.text, rxEntry) ?: rxName
-                matchedComposition = extractCompositionFromSegment(seg.text, stripSegments, rxEntry)
-                // Also verify that an exact-ish brand match didn't secretly add/drop an active salt (e.g. Pan 40 vs Pan-D)
-                val segEntry = lookupDrugEntryByText(expandStripContext(seg, stripSegments))
-                if (rxEntry != null && segEntry != null && segEntry.canonicalSalts.toSet() != rxEntry.canonicalSalts.toSet()) {
-                    compositionMismatchMessage = buildCompositionMismatchMessage(rxEntry, segEntry, matchedDispensedBrand)
+            // Ensure salts do not conflict (e.g. Rx "Glycomet" must NOT match strip "GLYCOMET-GP 1" in Pass 1!)
+            val saltsCompatible = rxSalts.isEmpty() || block.canonicalSalts.isEmpty() || block.canonicalSalts == rxSalts
+            if (!saltsCompatible) continue
+
+            val comp = resolveBlockComposition(block, stripBlocks, rxEntry)
+            val dispensed = block.detectedBrand.ifBlank { rxName }
+            return StripMatchCandidate(
+                block = block,
+                isExactBrandMatch = true,
+                dispensedBrand = dispensed,
+                composition = comp
+            )
+        }
+
+        // Pass 2: Same generic salt substitute match (different Indian brand or cut-strip foil with brand cut off)
+        if (rxEntry != null) {
+            for (block in orderedBlocks) {
+                val sameSaltSet = block.canonicalSalts.isNotEmpty() && block.canonicalSalts == rxEntry.canonicalSaltSet
+                val matchedOtherBrand = rxEntry.normalizedBrands.firstOrNull { (_, normBrand) ->
+                    block.brandHeaderPadded.isNotBlank() && block.brandHeaderPadded.contains(" $normBrand ")
                 }
-                break
+                val blockMatchesAllSalts = rxEntry.canonicalSalts.all { salt ->
+                    matchesSaltInPaddedText(salt, block.paddedNormalized)
+                }
+
+                val isCompatibleEntry = block.canonicalSalts.isEmpty() || sameSaltSet
+                if ((matchedOtherBrand != null && isCompatibleEntry) || (blockMatchesAllSalts && isCompatibleEntry)) {
+                    val isExact = !block.isCutStripFoil &&
+                        block.brandHeaderNormalized.isNotBlank() &&
+                        matchesBrandName(rxNorm, rxTokens, block.brandHeaderNormalized, block.brandHeaderPadded)
+
+                    val dispensed = when {
+                        block.isCutStripFoil -> ""
+                        block.detectedBrand.isNotBlank() -> block.detectedBrand
+                        matchedOtherBrand != null -> formatBrandTitle(matchedOtherBrand.first)
+                        else -> ""
+                    }
+                    val comp = resolveBlockComposition(block, stripBlocks, rxEntry)
+                    return StripMatchCandidate(
+                        block = block,
+                        isExactBrandMatch = isExact,
+                        dispensedBrand = dispensed,
+                        composition = comp
+                    )
+                }
             }
         }
 
-        // Pass 2: Same generic salt substitute match (different Indian brand or foil salt match)
-        if (matchedSegment == null && rxEntry != null) {
-            for (seg in sortedSegments) {
-                val segHasOtherBrand = rxEntry.knownBrands.firstOrNull { brand ->
-                    containsPhrase(seg.normalized, brand)
+        // Pass 3: Non-catalog drug where genericComposition was already known on Rx -> match all salt tokens
+        if (rxEntry == null && rxSalts.isNotEmpty()) {
+            for (block in orderedBlocks) {
+                if (rxSalts.all { matchesSaltInPaddedText(it, block.paddedNormalized) }) {
+                    val isExact = !block.isCutStripFoil &&
+                        block.brandHeaderNormalized.isNotBlank() &&
+                        matchesBrandName(rxNorm, rxTokens, block.brandHeaderNormalized, block.brandHeaderPadded)
+                    val comp = resolveBlockComposition(block, stripBlocks, null).ifBlank { med.genericComposition }
+                    return StripMatchCandidate(
+                        block = block,
+                        isExactBrandMatch = isExact,
+                        dispensedBrand = if (block.isCutStripFoil) "" else block.detectedBrand.ifBlank { rxName },
+                        composition = comp
+                    )
                 }
-                val segMatchesAllSalts = rxEntry.canonicalSalts.all { salt ->
-                    matchesSaltInText(salt, seg.normalized)
-                }
-                val segEntry = lookupDrugEntryByText(seg.text)
-                val sameSaltSet = segEntry != null &&
-                    segEntry.canonicalSalts.toSet() == rxEntry.canonicalSalts.toSet()
+            }
+        }
 
-                if ((segHasOtherBrand != null && (segEntry == null || sameSaltSet)) ||
-                    (segMatchesAllSalts && (segEntry == null || sameSaltSet))
+        return null
+    }
+
+    private fun findFdcMismatchMatch(
+        med: DraftMedication,
+        stripBlocks: List<StripBlock>,
+        cleanMatchedBlockIndices: Set<Int>
+    ): StripMatchCandidate? {
+        val rxName = med.prescribedName.ifBlank { med.name }.trim()
+        val rxEntry = lookupDrugEntryByText(
+            listOfNotNull(rxName, med.name, med.genericComposition.takeIf { it.isNotBlank() }).joinToString(" ")
+        ) ?: return null
+        val rxSalts = rxEntry.canonicalSaltSet
+
+        // Only inspect strip blocks not already cleanly matched to another medication on this Rx
+        val candidateBlocks = stripBlocks.filter { it.index !in cleanMatchedBlockIndices }
+        for (block in candidateBlocks) {
+            val stripSalts = block.canonicalSalts
+            if (stripSalts.isEmpty() || stripSalts == rxSalts) continue
+            val isSupersetOrSubset = stripSalts.containsAll(rxSalts) || rxSalts.containsAll(stripSalts)
+            if (isSupersetOrSubset) {
+                val dispensed = block.detectedBrand.ifBlank {
+                    block.detectedEntry?.compositionDisplay ?: block.cleanedComposition
+                }
+                val comp = block.cleanedComposition
+                    .ifBlank { block.detectedEntry?.compositionDisplay.orEmpty() }
+                val mismatchMsg = buildCompositionMismatchMessage(
+                    rxDisplay = rxEntry.compositionDisplay,
+                    rxSalts = rxSalts,
+                    stripDisplay = block.detectedEntry?.compositionDisplay ?: comp,
+                    stripSalts = stripSalts,
+                    dispensedBrand = dispensed
+                )
+                return StripMatchCandidate(
+                    block = block,
+                    isExactBrandMatch = false,
+                    dispensedBrand = dispensed,
+                    composition = comp,
+                    compositionMismatchMessage = mismatchMsg
+                )
+            }
+        }
+        return null
+    }
+
+    private fun resolveBlockComposition(
+        block: StripBlock,
+        allBlocks: List<StripBlock>,
+        targetEntry: IndianDrugEntry?
+    ): String {
+        if (block.cleanedComposition.isNotBlank()) {
+            return block.cleanedComposition
+        }
+        // Only if this matched block had NO composition line (e.g. front-only brand photo),
+        // look for a companion back-foil block that matches ALL canonical salts of targetEntry!
+        if (targetEntry != null) {
+            for (other in allBlocks) {
+                if (other.index == block.index) continue
+                if (other.cleanedComposition.isNotBlank() &&
+                    other.canonicalSalts == targetEntry.canonicalSaltSet
                 ) {
-                    matchedSegment = seg
-                    isExactBrandMatch = segHasOtherBrand != null &&
-                        (normalizeTokenKey(segHasOtherBrand) == normalizeTokenKey(rxName) ||
-                            rxNorm.contains(normalizeForSearch(segHasOtherBrand)))
-                    matchedDispensedBrand = when {
-                        segHasOtherBrand != null -> formatBrandTitle(segHasOtherBrand)
-                        else -> extractBrandFromSegment(seg.text, rxEntry) ?: rxName
-                    }
-                    matchedComposition = extractCompositionFromSegment(seg.text, stripSegments, rxEntry)
-                    break
+                    return other.cleanedComposition
                 }
             }
+            return targetEntry.compositionDisplay
         }
+        return ""
+    }
 
-        // Pass 2.5: Fixed-Dose Combination (FDC) / Extra-or-Missing Salt Mismatch Check
-        // Catches e.g. Rx prescribed Pantrat 40 (Pantoprazole only), pharmacy dispensed Pan-D (Pantoprazole + Domperidone)
-        if (matchedSegment == null && rxEntry != null) {
-            for (seg in sortedSegments) {
-                val segEntry = lookupDrugEntryByText(seg.text) ?: continue
-                val rxSalts = rxEntry.canonicalSalts.toSet()
-                val stripSalts = segEntry.canonicalSalts.toSet()
-                val isSupersetOrSubset = rxSalts != stripSalts &&
-                    (stripSalts.containsAll(rxSalts) || rxSalts.containsAll(stripSalts))
-                if (isSupersetOrSubset) {
-                    matchedSegment = seg
-                    isExactBrandMatch = false
-                    matchedDispensedBrand = extractBrandFromSegment(seg.text, segEntry) ?: segEntry.compositionDisplay
-                    matchedComposition = extractCompositionFromSegment(seg.text, stripSegments, segEntry)
-                    compositionMismatchMessage = buildCompositionMismatchMessage(rxEntry, segEntry, matchedDispensedBrand)
-                    break
-                }
-            }
+    private fun applyTriangulationMatch(
+        med: DraftMedication,
+        cleanMatch: StripMatchCandidate?,
+        stripBlocks: List<StripBlock>,
+        cleanMatchedBlockIndices: Set<Int>,
+        primaryStripPhoto: String?
+    ): DraftMedication {
+        val rxName = med.prescribedName.ifBlank { med.name }.trim()
+        val rxStrengths = extractStrengthValues("${med.dosage} $rxName")
+
+        val match = cleanMatch ?: findFdcMismatchMatch(med, stripBlocks, cleanMatchedBlockIndices)
+            ?: return med
+
+        val stripStrengths = match.block.strengths
+        val strengthMismatchMessage = if (match.compositionMismatchMessage == null) {
+            checkStrengthConflict(rxStrengths, stripStrengths)
+        } else {
+            null
         }
+        val mismatchMessage = match.compositionMismatchMessage ?: strengthMismatchMessage
 
-        // Pass 3: If Rx already had genericComposition (not in catalog), match generic salt tokens directly in strip
-        if (matchedSegment == null && med.genericComposition.isNotBlank()) {
-            val rxSalts = extractSaltsFromComposition(med.genericComposition)
-            if (rxSalts.isNotEmpty()) {
-                for (seg in sortedSegments) {
-                    if (rxSalts.all { matchesSaltInText(it, seg.normalized) }) {
-                        matchedSegment = seg
-                        isExactBrandMatch = false
-                        matchedDispensedBrand = extractBrandFromSegment(seg.text, null) ?: rxName
-                        matchedComposition = extractCompositionFromSegment(seg.text, stripSegments, null)
-                            .ifBlank { med.genericComposition }
-                        break
-                    }
-                }
-            }
-        }
-
-        if (matchedSegment == null) {
-            return med
-        }
-
-        // Expand context to the smallest strictly larger containing segment that has strength/composition values
-        val expandedText = expandStripContext(matchedSegment, stripSegments)
-        val stripStrengths = extractStrengthValues(matchedSegment.text).ifEmpty {
-            extractStrengthValues(expandedText)
-        }
-
-        val strengthMismatchMessage = checkStrengthConflict(rxStrengths, stripStrengths)
-        val mismatchMessage = compositionMismatchMessage ?: strengthMismatchMessage
-        val finalComposition = matchedComposition
-            .ifBlank { extractCompositionFromSegment(expandedText, stripSegments, rxEntry) }
+        val finalComposition = match.composition
             .ifBlank { med.genericComposition }
-            .ifBlank { rxEntry?.compositionDisplay.orEmpty() }
-            .ifBlank { extractCompositionFromSegment(fullStripText, stripSegments, rxEntry) }
 
         val updatedDosage = when {
             med.dosage.isNotBlank() -> med.dosage
             stripStrengths.size == 1 -> stripStrengths.first().rawText
-            stripStrengths.size in 2..3 -> stripStrengths.distinctBy { "${it.amount}_${it.unit}" }.joinToString(" + ") { it.rawText }
+            stripStrengths.size in 2..3 -> stripStrengths
+                .distinctBy { "${it.amount}_${it.unit}" }
+                .joinToString(" + ") { it.rawText }
             else -> extractDosageSummaryFromComposition(finalComposition)
         }
 
         return when {
             mismatchMessage != null -> med.copy(
                 prescribedName = rxName,
-                dispensedBrandName = matchedDispensedBrand,
+                dispensedBrandName = match.dispensedBrand,
                 genericComposition = finalComposition,
                 verificationStatus = VerificationStatus.MISMATCH_ALERT,
                 verificationNote = mismatchMessage,
@@ -783,9 +1768,9 @@ object PrescriptionParser {
                 stripImagePath = primaryStripPhoto ?: med.stripImagePath
             )
 
-            isExactBrandMatch -> med.copy(
+            match.isExactBrandMatch -> med.copy(
                 prescribedName = rxName,
-                dispensedBrandName = matchedDispensedBrand,
+                dispensedBrandName = match.dispensedBrand,
                 genericComposition = finalComposition,
                 dosage = updatedDosage,
                 verificationStatus = VerificationStatus.VERIFIED_EXACT,
@@ -799,11 +1784,15 @@ object PrescriptionParser {
 
             else -> med.copy(
                 prescribedName = rxName,
-                dispensedBrandName = matchedDispensedBrand,
+                dispensedBrandName = match.dispensedBrand,
                 genericComposition = finalComposition,
                 dosage = updatedDosage,
                 verificationStatus = VerificationStatus.VERIFIED_SUBSTITUTE,
-                verificationNote = "Pharmacist brand equivalent (same medicine salt)",
+                verificationNote = if (match.block.isCutStripFoil) {
+                    "Verified active salt on cut medicine foil ($finalComposition)"
+                } else {
+                    "Pharmacist brand equivalent (same medicine salt)"
+                },
                 stripImagePath = primaryStripPhoto ?: med.stripImagePath
             )
         }
@@ -812,28 +1801,54 @@ object PrescriptionParser {
     private fun matchesBrandName(
         rxNorm: String,
         rxTokens: List<String>,
-        stripNorm: String
+        stripHeaderNorm: String,
+        stripHeaderPadded: String
     ): Boolean {
-        if (rxNorm.length >= 3 && containsPhrase(stripNorm, rxNorm)) return true
-        val rxCompact = rxNorm.replace(" ", "")
-        val stripCompact = stripNorm.replace(" ", "")
-        if (rxCompact.length >= 4 && stripCompact.contains(rxCompact)) return true
+        if (rxNorm.isBlank() || stripHeaderNorm.isBlank()) return false
+
+        // 1. Exact phrase match on word boundaries (never arbitrary substring like "razo" in "pantoprazole"!)
+        if (rxNorm.length >= 3 && stripHeaderPadded.contains(" $rxNorm ")) {
+            // Make sure a plain brand like "Telma" or "Razo" does NOT match a modifier FDC header like "Telma H" or "Razo D"
+            // if the header has an extra letter modifier token right after rxNorm
+            val afterIdx = stripHeaderPadded.indexOf(" $rxNorm ") + rxNorm.length + 2
+            val remainder = stripHeaderPadded.substring(afterIdx).trim()
+            val nextToken = remainder.substringBefore(" ")
+            val isFdcSuffix = nextToken in setOf("d", "dsr", "h", "am", "a", "gp", "cv", "sp", "p", "m", "m1", "m2", "mr", "lc", "l")
+            if (!isFdcSuffix) return true
+        }
+
+        // 2. Token-level comparison (handles hyphen/space variants like "CEFPO CV" vs "CEFPOCV", "DEW SOFT" vs "DEWSOFT", and minor OCR typos)
+        val stripWords = stripHeaderNorm.split(" ").filter { it.isNotBlank() }
+        val stripMeaningful = stripWords.filter { it !in brandStopWords && !it.all { ch -> ch.isDigit() } }
+        if (rxTokens.isEmpty() || stripMeaningful.isEmpty()) return false
+
+        // Whole-token compact match for multi-word brand variants (e.g. "cefpo" + "cv" == "cefpocv"), NOT substring!
+        val rxCompact = rxTokens.joinToString("")
+        if (rxTokens.size >= 2 && rxCompact.length >= 5) {
+            if (stripMeaningful.any { it == rxCompact }) return true
+        }
+        val stripCompact = stripMeaningful.joinToString("")
+        if (rxCompact.length >= 4 && rxCompact == stripCompact) return true
 
         val primaryToken = rxTokens.firstOrNull { it.length >= 4 } ?: return false
-        val stripWords = stripNorm.split(" ").filter { it.length >= 3 }
         val primaryMatched = stripWords.any { word ->
             word == primaryToken ||
-                (primaryToken.length >= 5 && levenshteinSimilarity(primaryToken, word) >= 0.78)
+                (primaryToken.length >= 5 && word.length >= 4 && levenshteinSimilarity(primaryToken, word) >= 0.80)
         }
         if (!primaryMatched) return false
 
-        // If Rx has a short modifier token like "cv", "p", "d", "dsr", "sr", require it if present
-        val modifierTokens = rxTokens.drop(1).filter { it.length in 1..3 && it.all { ch -> ch.isLetter() } }
-        if (modifierTokens.isNotEmpty()) {
-            return modifierTokens.all { mod ->
-                stripWords.contains(mod) || stripCompact.contains(primaryToken + mod)
+        // If Rx has a short modifier token like "cv", "p", "d", "dsr", "sr", "h", "am", "gp", "lc", require it in strip header!
+        val rxModifiers = rxTokens.drop(1).filter { it.length in 1..3 && it.all { ch -> ch.isLetterOrDigit() } }
+        if (rxModifiers.isNotEmpty()) {
+            return rxModifiers.all { mod ->
+                stripWords.contains(mod) || stripWords.contains(primaryToken + mod)
             }
         }
+
+        // Conversely, if Rx has NO FDC modifier, do NOT treat an FDC-suffixed strip header (e.g. "TELMA-H", "RAZO-D", "PAN-D") as an exact brand match
+        val stripExtraFdcMod = stripWords.any { it in setOf("d", "dsr", "h", "am", "gp", "cv", "sp", "lc") }
+        if (stripExtraFdcMod) return false
+
         return true
     }
 
@@ -868,42 +1883,22 @@ object PrescriptionParser {
     }
 
     private fun buildCompositionMismatchMessage(
-        rxEntry: IndianDrugEntry,
-        stripEntry: IndianDrugEntry,
+        rxDisplay: String,
+        rxSalts: Set<String>,
+        stripDisplay: String,
+        stripSalts: Set<String>,
         dispensedBrand: String
     ): String {
-        val rxSalts = rxEntry.canonicalSalts.toSet()
-        val stripSalts = stripEntry.canonicalSalts.toSet()
         val extra = (stripSalts - rxSalts).map { it.replaceFirstChar { c -> c.titlecase(Locale.US) } }
         val missing = (rxSalts - stripSalts).map { it.replaceFirstChar { c -> c.titlecase(Locale.US) } }
         return when {
             extra.isNotEmpty() && missing.isEmpty() ->
-                "Composition mismatch: Rx prescribed ${rxEntry.compositionDisplay} only, but strip ($dispensedBrand) also contains ${extra.joinToString(", ")}. Confirm with pharmacist before taking."
+                "Composition mismatch: Rx prescribed $rxDisplay only, but strip ($dispensedBrand) also contains ${extra.joinToString(", ")}. Confirm with pharmacist before taking."
             missing.isNotEmpty() && extra.isEmpty() ->
-                "Composition mismatch: Rx prescribed ${rxEntry.compositionDisplay}, but strip ($dispensedBrand) is missing ${missing.joinToString(", ")}. Confirm with pharmacist before taking."
+                "Composition mismatch: Rx prescribed $rxDisplay, but strip ($dispensedBrand) is missing ${missing.joinToString(", ")}. Confirm with pharmacist before taking."
             else ->
-                "Composition mismatch: Rx prescribed ${rxEntry.compositionDisplay}, but strip ($dispensedBrand) contains ${stripEntry.compositionDisplay}. Confirm with pharmacist before taking."
+                "Composition mismatch: Rx prescribed $rxDisplay, but strip ($dispensedBrand) contains $stripDisplay. Confirm with pharmacist before taking."
         }
-    }
-
-    private fun expandStripContext(matchedSegment: StripSegment, stripSegments: List<StripSegment>): String {
-        val directStrengths = extractStrengthValues(matchedSegment.text)
-        val directHasSalt = lookupDrugEntryByText(matchedSegment.text)?.canonicalSalts?.any {
-            matchesSaltInText(it, matchedSegment.normalized)
-        } == true
-        if (directStrengths.isNotEmpty() && directHasSalt) {
-            return matchedSegment.text
-        }
-        val containing = stripSegments
-            .filter { it.text.length > matchedSegment.text.length && it.text.contains(matchedSegment.text) }
-            .sortedBy { it.text.length }
-        return containing.firstOrNull { seg ->
-            val segStrengths = extractStrengthValues(seg.text)
-            val segEntry = lookupDrugEntryByText(seg.text)
-            segStrengths.isNotEmpty() && (segEntry == null || segEntry.canonicalSalts.any { matchesSaltInText(it, seg.normalized) })
-        }?.text
-            ?: containing.firstOrNull { extractStrengthValues(it.text).isNotEmpty() }?.text
-            ?: matchedSegment.text
     }
 
     private fun extractStrengthValues(text: String): List<StrengthValue> {
@@ -926,7 +1921,7 @@ object PrescriptionParser {
             consumedRanges.add(m.range)
         }
 
-        // 2. Capture standard strengths & % concentrations (e.g. "0.025% w/w", "500 mg", "40 mg")
+        // 2. Capture standard strengths & % concentrations (e.g. "0.025% w/w", "500 mg", "40 mg", "60000 IU")
         for (m in dosageRegex.findAll(text)) {
             if (consumedRanges.any { it.first <= m.range.first && m.range.last <= it.last }) continue
             val raw = m.groupValues[1].trim()
@@ -949,14 +1944,13 @@ object PrescriptionParser {
     private fun lookupDrugEntryByText(text: String): IndianDrugEntry? {
         val norm = normalizeForSearch(text)
         if (norm.isBlank()) return null
+        val padded = " $norm "
 
         // 1. Check explicit printed salt matches FIRST, preferring entries that match the MOST salts
-        // (so "Aceclofenac 100 mg + Paracetamol 325 mg" resolves to aceclofenac_para, not plain paracetamol,
-        // and "Pantoprazole 40 mg + Domperidone 30 mg" resolves to pantoprazole_dom, not plain pantoprazole!)
         var bestSaltEntry: IndianDrugEntry? = null
         var bestSaltCount = 0
         for (entry in indianDrugCatalog) {
-            if (entry.canonicalSalts.all { matchesSaltInText(it, norm) }) {
+            if (entry.canonicalSalts.all { matchesSaltInPaddedText(it, padded) }) {
                 if (entry.canonicalSalts.size > bestSaltCount) {
                     bestSaltCount = entry.canonicalSalts.size
                     bestSaltEntry = entry
@@ -967,103 +1961,24 @@ object PrescriptionParser {
             return bestSaltEntry
         }
 
-        // 2. Check brand matches (prefer more salts first, then longer brand name so "cefpo cv" beats "cefpo" and "pan d" beats "pan")
+        // 2. Check brand matches (prefer more salts first, then longer brand name so "glycomet gp 1" beats "glycomet" and "telma h" beats "telma")
         var bestBrandEntry: IndianDrugEntry? = null
         var bestBrandSaltCount = 0
         var bestBrandLen = 0
         for (entry in indianDrugCatalog) {
-            for (brand in entry.knownBrands) {
-                if (containsPhrase(norm, brand)) {
+            for ((_, normBrand) in entry.normalizedBrands) {
+                if (padded.contains(" $normBrand ")) {
                     val isBetter = entry.canonicalSalts.size > bestBrandSaltCount ||
-                        (entry.canonicalSalts.size == bestBrandSaltCount && brand.length > bestBrandLen)
+                        (entry.canonicalSalts.size == bestBrandSaltCount && normBrand.length > bestBrandLen)
                     if (isBetter) {
                         bestBrandSaltCount = entry.canonicalSalts.size
-                        bestBrandLen = brand.length
+                        bestBrandLen = normBrand.length
                         bestBrandEntry = entry
                     }
                 }
             }
         }
         return bestBrandEntry ?: bestSaltEntry
-    }
-
-    private fun extractBrandFromSegment(segmentText: String, entry: IndianDrugEntry?): String? {
-        val norm = normalizeForSearch(segmentText)
-        if (entry != null) {
-            val matchedBrand = entry.knownBrands
-                .sortedByDescending { it.length }
-                .firstOrNull { containsPhrase(norm, it) }
-            if (matchedBrand != null) return formatBrandTitle(matchedBrand)
-        }
-        val anyEntry = lookupDrugEntryByText(segmentText)
-        if (anyEntry != null) {
-            val matchedBrand = anyEntry.knownBrands
-                .sortedByDescending { it.length }
-                .firstOrNull { containsPhrase(norm, it) }
-            if (matchedBrand != null) return formatBrandTitle(matchedBrand)
-        }
-        val firstLine = segmentText.lines().firstOrNull()?.trim().orEmpty()
-        val cleaned = formPrefixRegex.replace(firstLine, "")
-            .replace(dosageRegex, "")
-            .replace(Regex("""\b(tablets?|capsules?|ip|usp|bp|gastro[- ]resistant|film[- ]coated|oral|suspension|syrup|cream|lotion|ointment|soap)\b""", RegexOption.IGNORE_CASE), "")
-            .trim(' ', '-', '–', ':', ',', '.', ';', '+', '/')
-            .replace(Regex("\\s+"), " ")
-        return cleaned.takeIf { it.length in 2..32 }
-    }
-
-    private fun extractCompositionFromSegment(
-        segmentText: String,
-        allSegments: List<StripSegment>,
-        entry: IndianDrugEntry?
-    ): String {
-        val targetEntry = entry ?: lookupDrugEntryByText(segmentText)
-        val candidates = buildList {
-            add(segmentText)
-            allSegments
-                .filter { it.text.length > segmentText.length && it.text.contains(segmentText) }
-                .sortedBy { it.text.length }
-                .take(2)
-                .forEach { add(it.text) }
-        }
-
-        // 1. First look inside the matched segment and its immediate containing block
-        for (candidate in candidates) {
-            findPrintedCompositionLine(candidate, targetEntry)?.let { return it }
-        }
-
-        // 2. If the brand was matched on a front strip / pharmacy bill (no salt printed),
-        // search across ALL strip segments (e.g. back foil photo!) for the matching printed salt + concentration line!
-        if (targetEntry != null) {
-            for (seg in allSegments.sortedBy { it.text.length }) {
-                val matchesAllSalts = targetEntry.canonicalSalts.all { matchesSaltInText(it, seg.normalized) }
-                if (matchesAllSalts) {
-                    findPrintedCompositionLine(seg.text, targetEntry)?.let { return it }
-                }
-            }
-        }
-
-        return targetEntry?.compositionDisplay.orEmpty()
-    }
-
-    private fun findPrintedCompositionLine(text: String, targetEntry: IndianDrugEntry?): String? {
-        val lines = text.lines().map { it.trim() }.filter { it.isNotBlank() }
-        for (line in lines) {
-            val normLine = normalizeForSearch(line)
-            val hasStrength = extractStrengthValues(line).isNotEmpty()
-            val hasSaltWord = targetEntry?.saltKeywords?.any { normLine.contains(it) } == true ||
-                (line.contains("+") && hasStrength)
-            if (hasStrength && hasSaltWord) {
-                val cleaned = line
-                    .replace(Regex("""\b(gastro[- ]resistant|film[- ]coated|sustained[- ]release|extended[- ]release|tablets?|capsules?|syrup|suspension|oral\s*drops?|cream|lotion|ointment|gel|ip|usp|bp)\b""", RegexOption.IGNORE_CASE), "")
-                    .replace(Regex("""\s*\+\s*"""), " + ")
-                    .replace(Regex("""\s+"""), " ")
-                    .trim(' ', '-', '–', ':', ',', '.', ';')
-                if (cleaned.length in 5..110) {
-                    return cleaned
-                }
-            }
-        }
-        return null
     }
 
     private fun inferCanonicalSalts(med: DraftMedication): List<String> {
@@ -1082,40 +1997,58 @@ object PrescriptionParser {
     }
 
     private fun extractSaltsFromComposition(composition: String): List<String> {
-        return composition
+        // Strip concentrations (like "125 mg/5 ml") and dosages BEFORE splitting on "/" so "/5 ml" never becomes a fake salt!
+        val withoutDosages = composition
+            .lowercase(Locale.US)
+            .replace(concentrationSlashRegex, " ")
+            .replace(comboDosageRegex, " ")
+            .replace(dosageRegex, " ")
+            .replace(Regex("""\b(?:w/w|w/v|v/v)\b"""), " ")
+
+        return withoutDosages
             .split(Regex("""[+,/&]|\band\b|\bwith\b""", RegexOption.IGNORE_CASE))
             .map { part ->
-                part.lowercase(Locale.US)
-                    .replace(dosageRegex, "")
-                    .replace(Regex("""\b(ip|usp|bp|eq\.?\s*to|tablets?|capsules?|cream|lotion|ointment|gel|syrup|w/w|w/v)\b"""), "")
-                    .replace(Regex("""[^a-z\s]"""), " ")
+                var cleaned = part
+                    .replace(saltNoiseWordsRegex, " ")
+                    .replace(Regex("""[^a-z0-9\s]"""), " ")
+                    .replace(Regex("""\b\d+\b"""), " ")
                     .replace(Regex("""\s+"""), " ")
                     .trim()
+                // Strip trailing "calcium" ONLY when preceded by a drug name (e.g. "atorvastatin calcium" -> "atorvastatin"), NOT standalone "calcium"!
+                val trailingCalcium = trailingCalciumSaltRegex.matchEntire(cleaned)
+                if (trailingCalcium != null) {
+                    cleaned = trailingCalcium.groupValues[1].trim()
+                }
+                cleaned
             }
             .filter { it.length >= 3 }
             .map { raw ->
-                saltAliases[raw] ?: saltAliases.entries.firstOrNull { raw.contains(it.key) }?.value ?: raw
+                saltAliases[raw]
+                    ?: saltAliases.entries.firstOrNull { (k, _) ->
+                        " $raw ".contains(" $k ")
+                    }?.value
+                    ?: raw
             }
+            .filter { it.length >= 3 }
             .distinct()
     }
 
-    private fun matchesSaltInText(canonicalSalt: String, normalizedText: String): Boolean {
-        if (containsPhrase(normalizedText, canonicalSalt)) return true
-        for ((alias, target) in saltAliases) {
-            if (target == canonicalSalt && containsPhrase(normalizedText, alias)) return true
+    private fun matchesSaltInPaddedText(canonicalSalt: String, paddedNormalizedText: String): Boolean {
+        if (paddedNormalizedText.contains(" $canonicalSalt ")) return true
+        val aliases = aliasesByCanonicalSalt[canonicalSalt]
+        if (aliases != null) {
+            for (alias in aliases) {
+                if (paddedNormalizedText.contains(" $alias ")) return true
+            }
         }
-        if (canonicalSalt == "clavulanate" && containsPhrase(normalizedText, "clavulanic")) return true
         return false
-    }
-
-    private fun containsPhrase(normalizedText: String, phrase: String): Boolean {
-        val cleanPhrase = normalizeForSearch(phrase)
-        if (cleanPhrase.isBlank()) return false
-        return Regex("""(?:^|\s)${Regex.escape(cleanPhrase)}(?:$|\s)""").containsMatchIn(normalizedText)
     }
 
     private fun normalizeForSearch(text: String): String {
         return text.lowercase(Locale.US)
+            .replace("…", " ")
+            // Replace all dots EXCEPT decimal points strictly between digits (preserves 0.5, 12.5, 0.025; strips ...Clindamycin)
+            .replace(Regex("""(?<!\d)\.|\.(?!\d)"""), " ")
             .replace(Regex("""[^a-z0-9.%]+"""), " ")
             .replace(Regex("""\s+"""), " ")
             .trim()
@@ -1125,11 +2058,16 @@ object PrescriptionParser {
         return text.lowercase(Locale.US).replace(Regex("""[^a-z0-9]"""), "")
     }
 
+    private val brandStopWords = setOf(
+        "tab", "tablet", "tablets", "cap", "capsule", "capsules", "syp", "syrup",
+        "cream", "lotion", "soap", "oint", "ointment", "gel", "drops", "eye", "ear", "nasal",
+        "inhaler", "face", "wash", "mg", "mcg", "ml", "iu", "ip", "usp", "bp"
+    )
+
     private fun tokenizeMeaningful(text: String): List<String> {
-        val stopWords = setOf("tab", "tablet", "cap", "capsule", "syp", "syrup", "cream", "lotion", "soap", "oint", "ointment", "gel", "drops", "mg", "mcg", "ml")
         return normalizeForSearch(text)
             .split(" ")
-            .filter { it.isNotBlank() && it !in stopWords && !it.all { ch -> ch.isDigit() } }
+            .filter { it.isNotBlank() && it !in brandStopWords && !it.all { ch -> ch.isDigit() } }
     }
 
     private fun levenshteinSimilarity(a: String, b: String): Double {
@@ -1158,6 +2096,7 @@ object PrescriptionParser {
                     when {
                         seg.length <= 2 && seg.all { it.isLetter() } -> seg.uppercase(Locale.US)
                         seg.equals("dsr", ignoreCase = true) -> "DSR"
+                        seg.equals("dds", ignoreCase = true) -> "DDS"
                         else -> seg.lowercase(Locale.US).replaceFirstChar { it.titlecase(Locale.US) }
                     }
                 }
@@ -1165,26 +2104,93 @@ object PrescriptionParser {
     }
 
     // -------------------------------------------------------------------------
+    // OCR Lookalike Normalization (Slots & Numeric Strengths)
+    // -------------------------------------------------------------------------
+
+    private fun normalizeOcrLookalikes(line: String): String {
+        // 1. Fix OCR lookalikes inside X-Y-Z / X-Y-Z-W dose slots: l-0-l -> 1-0-1, O-0-1 -> 0-0-1, 1-O-1 -> 1-0-1
+        var result = ocrSlotFixRegex.replace(line) { m ->
+            fun fixSlot(s: String): String = s
+                .replace('l', '1')
+                .replace('I', '1')
+                .replace('|', '1')
+                .replace('O', '0')
+                .replace('o', '0')
+
+            val s1 = fixSlot(m.groupValues[1])
+            val sep1 = m.groupValues[2]
+            val s2 = fixSlot(m.groupValues[3])
+            val sep2 = m.groupValues[4]
+            val s3 = fixSlot(m.groupValues[5])
+            val sep3 = m.groupValues[6]
+            val s4 = m.groupValues[7]
+            if (s4.isNotBlank()) {
+                "$s1$sep1$s2$sep2$s3$sep3${fixSlot(s4)}"
+            } else {
+                "$s1$sep1$s2$sep2$s3"
+            }
+        }
+
+        // 2. Fix OCR lookalikes inside numeric strengths right before dosage units: 5OO mg -> 500 mg, 4O mg -> 40 mg, O.5 mg -> 0.5 mg
+        result = ocrDosageNumberFixRegex.replace(result) { m ->
+            val token = m.groupValues[1]
+            // Require at least one real digit so English words are never rewritten
+            if (token.any { it.isDigit() }) {
+                token
+                    .replace('O', '0')
+                    .replace('o', '0')
+                    .replace('I', '1')
+                    .replace('l', '1')
+            } else {
+                token
+            }
+        }
+        return result
+    }
+
+    // -------------------------------------------------------------------------
     // Prescription Line & Header Parsing
     // -------------------------------------------------------------------------
 
     private fun extractDoctorName(lines: List<String>): String {
-        for (line in lines.take(10)) {
+        val headerLines = lines.take(10)
+        // Pass 1: Prefer an actual prescribing doctor line, skipping clinic/hospital letterheads like "Dr. Mohan's Diabetes Specialities Centre"
+        for (line in headerLines) {
+            val lower = line.lowercase(Locale.US)
+            val isClinicHeader = possessiveDoctorRegex.containsMatchIn(line) ||
+                clinicLineIndicators.any { lower.contains(it) }
+            if (isClinicHeader) continue
+
             val m = doctorRegex.find(line)
             if (m != null) {
-                return m.groupValues[1]
-                    .substringBefore(",")
-                    .substringBefore("MBBS")
-                    .substringBefore("MD")
-                    .substringBefore("DO")
-                    .trim()
+                return cleanDoctorNameMatch(m.groupValues[1])
+            }
+        }
+        // Pass 2: Fallback if only a letterhead with "Dr." exists
+        for (line in headerLines) {
+            val m = doctorRegex.find(line)
+            if (m != null) {
+                return cleanDoctorNameMatch(m.groupValues[1])
             }
         }
         return ""
     }
 
+    private fun cleanDoctorNameMatch(raw: String): String {
+        return raw
+            .substringBefore(",")
+            .substringBefore("MBBS")
+            .substringBefore("MD")
+            .substringBefore("MS")
+            .substringBefore("DO")
+            .substringBefore("DM")
+            .substringBefore("DNB")
+            .substringBefore("BDS")
+            .trim()
+    }
+
     private fun extractClinicName(lines: List<String>, doctorName: String): String {
-        val clinicKeywords = listOf("clinic", "hospital", "medical", "care", "health", "center", "centre", "diagnostics")
+        val clinicKeywords = listOf("clinic", "hospital", "medical", "care", "health", "center", "centre", "diagnostics", "specialities", "institute")
         return lines.take(6).firstOrNull { line ->
             val lower = line.lowercase(Locale.US)
             clinicKeywords.any { lower.contains(it) } && (doctorName.isBlank() || !line.contains(doctorName))
@@ -1284,8 +2290,9 @@ object PrescriptionParser {
 
     private fun groupMedicationBlocks(lines: List<String>): List<String> {
         val blocks = mutableListOf<StringBuilder>()
-        for (line in lines) {
-            if (isHeaderOrNoiseLine(line)) continue
+        for (rawLine in lines) {
+            if (isHeaderOrNoiseLine(rawLine)) continue
+            val line = normalizeOcrLookalikes(rawLine)
 
             when {
                 looksLikeMedicationLine(line) && !isScheduleOnlyLine(line) -> {
@@ -1299,29 +2306,98 @@ object PrescriptionParser {
         return blocks.map { it.toString() }
     }
 
-    private fun parseBlock(block: String, timeSlots: TimeSlotPreferences): DraftMedication? {
+    private fun parseBlock(block: String, timeSlots: TimeSlotPreferences): List<DraftMedication> {
         val lower = block.lowercase(Locale.US)
+        val form = detectForm(lower)
+
+        // Check for single-line split body-area topical prescriptions, e.g.:
+        // "1. E/A Tretin 0.025% Cream — Apply on Back daily night, Face alternate days night x 30 days"
+        if (form == MedicationForm.TOPICAL || form == MedicationForm.LOTION || form == MedicationForm.SOAP) {
+            val splitBlocks = trySplitMultiBodyAreaBlock(block)
+            if (splitBlocks != null) {
+                return splitBlocks.mapNotNull { parseSingleBlock(it, timeSlots) }
+            }
+        }
+
+        return listOfNotNull(parseSingleBlock(block, timeSlots))
+    }
+
+    private fun trySplitMultiBodyAreaBlock(block: String): List<String>? {
+        val separatorMatch = Regex("""\s*[—–]\s*|\s+-\s+|\bapply\s+""", RegexOption.IGNORE_CASE).find(block)
+            ?: return null
+        val prefixPart = block.substring(0, separatorMatch.range.first).trim()
+        val tailPart = block.substring(separatorMatch.range.last + 1).trim()
+        if (!tailPart.contains(",") && !tailPart.contains(";")) return null
+
+        val durationMatch = durationDaysRegex.find(tailPart)
+        val sharedDuration = durationMatch?.value?.trim().orEmpty()
+        val tailWithoutDuration = if (durationMatch != null) {
+            tailPart.removeRange(durationMatch.range).trim()
+        } else {
+            tailPart
+        }
+
+        val subClauses = tailWithoutDuration.split(Regex("""[,;]"""))
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+        if (subClauses.size < 2) return null
+
+        val areaRegex = Regex("""\b(face|back|scalp|chest|neck|affected\s*area|both\s*eyes|left\s*eye|right\s*eye)\b""", RegexOption.IGNORE_CASE)
+        val allHaveDistinctAreas = subClauses.all { areaRegex.containsMatchIn(it) } &&
+            subClauses.mapNotNull { areaRegex.find(it)?.value?.lowercase(Locale.US) }.distinct().size == subClauses.size
+        if (!allHaveDistinctAreas) return null
+
+        return subClauses.map { clause ->
+            buildString {
+                append(prefixPart)
+                append(" — ")
+                append(clause)
+                if (sharedDuration.isNotBlank()) {
+                    append(" ")
+                    append(sharedDuration)
+                }
+            }
+        }
+    }
+
+    private fun parseSingleBlock(block: String, timeSlots: TimeSlotPreferences): DraftMedication? {
+        val lower = block.lowercase(Locale.US)
+        val headPart = block.substringBefore(" | ")
 
         // 1. Detect form & body area / route (E/A, L/A, Face, Back, Scalp, etc.)
         val form = detectForm(lower)
         val bodyAreaOrRoute = extractBodyAreaOrRoute(lower)
 
-        // 2. Detect dosage strength (explicit unit first, then Indian bare tablet/capsule strength fallback)
-        val dosageMatches = dosageRegex.findAll(block).map { it.groupValues[1].trim() }.toList()
+        // 2. Detect dosage strength (combo multi-strength FDC first, then single explicit unit, then bare Indian tablet/capsule strength)
+        val comboMatch = comboDosageRegex.find(headPart)?.groupValues?.get(1)?.trim()
+            ?.replace(Regex("""\s*\+\s*"""), " + ")
+            ?.replace(Regex("""\s+"""), " ")
+        val dosageMatches = dosageRegex.findAll(headPart).map { it.groupValues[1].trim() }.toList()
         var bareStrengthToken: String? = null
-        val primaryDosage = if (dosageMatches.isNotEmpty()) {
-            dosageMatches.first()
-        } else if (form == MedicationForm.TABLET || form == MedicationForm.CAPSULE) {
-            val bareMatch = bareIndianStrengthRegex.find(block.substringBefore(" | "))
-            val num = bareMatch?.groupValues?.get(1)?.toDoubleOrNull()
-            if (bareMatch != null && num != null && num in 5.0..2000.0) {
-                bareStrengthToken = bareMatch.groupValues[1]
-                "${bareMatch.groupValues[1]} mg"
-            } else {
-                ""
+        val primaryDosage = when {
+            !comboMatch.isNullOrBlank() -> comboMatch
+            dosageMatches.isNotEmpty() -> dosageMatches.first()
+            form == MedicationForm.TABLET || form == MedicationForm.CAPSULE -> {
+                val bareMatch = bareIndianStrengthRegex.find(headPart)
+                val num = bareMatch?.groupValues?.get(1)?.toDoubleOrNull()
+                val precedingWord = if (bareMatch != null) {
+                    headPart.substring(0, bareMatch.range.first).trim().substringAfterLast(" ")
+                } else {
+                    ""
+                }
+                // Allow 1..4 mg bare strengths (e.g. Amaryl 2, Emeset 4, Myoril 4) only after a full brand word (>= 3 letters, no hyphen suffix like Glycomet-GP 1)
+                val validBare = bareMatch != null && num != null && (
+                    num in 5.0..2000.0 ||
+                        (num in 1.0..4.9 && precedingWord.length >= 3 && !precedingWord.contains("-"))
+                    )
+                if (validBare) {
+                    bareStrengthToken = bareMatch!!.groupValues[1]
+                    "${bareMatch.groupValues[1]} mg"
+                } else {
+                    ""
+                }
             }
-        } else {
-            ""
+            else -> ""
         }
 
         // 3. Detect meal timing (including B/F, A/F, E/S)
@@ -1333,8 +2409,16 @@ object PrescriptionParser {
         // 5. Detect duration
         val rawDurationDays = extractDurationDays(block)
 
-        // 6. Detect interval days (alternate days, every N days, weekly)
-        val rawIntervalDays = extractIntervalDays(lower)
+        // 6. Detect interval days (alternate days, every N days, weekly) + high-dose weekly safety guard
+        val parsedIntervalDays = extractIntervalDays(lower)
+        val highDoseWeekly = isHighDoseWeeklyDrug(block, dosage = primaryDosage)
+        val explicitDaily = Regex("""\b(daily|every\s*day|1-0-0|0-0-1|1-0-1|1-1-1)\b""").containsMatchIn(lower)
+        val rawIntervalDays = if (highDoseWeekly && parsedIntervalDays == 1 && !explicitDaily) 7 else parsedIntervalDays
+        val weeklyGuardWarning = if (highDoseWeekly && rawIntervalDays == 7 && parsedIntervalDays == 1) {
+            "High-dose weekly medication — defaulted to once weekly (confirm exact schedule with doctor; never take daily)."
+        } else {
+            null
+        }
 
         // 7. Detect schedule times & frequency label
         val schedule = extractSchedule(block, lower, timeSlots)
@@ -1366,6 +2450,8 @@ object PrescriptionParser {
             else -> ""
         }
 
+        val combinedWarnings = (mathResult.safetyWarnings + listOfNotNull(weeklyGuardWarning)).distinct()
+
         return DraftMedication(
             name = medName,
             prescribedName = medName,
@@ -1382,7 +2468,7 @@ object PrescriptionParser {
             isAsNeeded = schedule.asNeeded,
             verificationStatus = VerificationStatus.NEEDS_STRIP_PHOTO,
             verificationNote = mathResult.verificationNote,
-            safetyWarnings = mathResult.safetyWarnings,
+            safetyWarnings = combinedWarnings,
             confidenceNote = confidenceNote
         )
     }
@@ -1472,8 +2558,8 @@ object PrescriptionParser {
         Regex("""\b(inj(?:ection)?|vial|ampoule|syringe)\b""").containsMatchIn(lower) -> MedicationForm.INJECTION
         Regex("""\b(inhaler|puff(?:s)?|nebuli|respule)\b""").containsMatchIn(lower) -> MedicationForm.INHALER
         Regex("""\b(syp|syrup|susp(?:ension)?|liquid|elixir|ml|tsp|tbsp)\b""").containsMatchIn(lower) -> MedicationForm.SYRUP
-        Regex("""\b(cap(?:sule)?s?|rotacap)\b""").containsMatchIn(lower) -> MedicationForm.CAPSULE
-        Regex("""(?:^|\s)t\.\s|\b(tab(?:let)?s?)\b""").containsMatchIn(lower) -> MedicationForm.TABLET
+        Regex("""\b(cap(?:sule)?s?|rotacap)\b|(?:^|\s|\d[.)]\s*)c[.,]\s+""").containsMatchIn(lower) -> MedicationForm.CAPSULE
+        Regex("""(?:^|\s|\d[.)]\s*)t[.,]?\s+|\b(tab(?:let)?s?)\b""").containsMatchIn(lower) -> MedicationForm.TABLET
         else -> MedicationForm.TABLET
     }
 
@@ -1522,15 +2608,30 @@ object PrescriptionParser {
     }
 
     private fun extractDurationDays(block: String): Int? {
-        val match = durationDaysRegex.find(block) ?: return null
-        val numberStr = match.groupValues[1].ifBlank { match.groupValues[3] }
-        val unitStr = match.groupValues[2].ifBlank { match.groupValues[4] }.lowercase(Locale.US)
-        val count = numberStr.toIntOrNull() ?: return null
-        if (count <= 0) return null
-        return when {
-            unitStr.startsWith("w") -> (count * 7).coerceAtMost(365)
-            unitStr.startsWith("m") -> (count * 30).coerceAtMost(365)
-            else -> count.coerceAtMost(365)
+        val match = durationDaysRegex.find(block)
+        if (match != null) {
+            val numberStr = match.groupValues[1].ifBlank { match.groupValues[3] }
+            val unitStr = match.groupValues[2].ifBlank { match.groupValues[4] }.lowercase(Locale.US)
+            val count = numberStr.toIntOrNull()
+            if (count != null && count > 0) {
+                return when {
+                    unitStr.startsWith("w") -> (count * 7).coerceAtMost(365)
+                    unitStr.startsWith("m") -> (count * 30).coerceAtMost(365)
+                    else -> count.coerceAtMost(365)
+                }
+            }
+        }
+        // Fallback: Commonwealth clinical fraction durations (10/7 = 10 days, 2/52 = 14 days, 3/12 = 90 days)
+        // Skip date strings like 14/12/2026 (already excluded by negative lookahead/lookbehind on '/')
+        val frac = fractionDurationRegex.find(block) ?: return null
+        val n = frac.groupValues[1].toIntOrNull() ?: return null
+        val denom = frac.groupValues[2].toIntOrNull() ?: return null
+        if (n <= 0) return null
+        return when (denom) {
+            7 -> n.coerceAtMost(365)
+            52 -> (n * 7).coerceAtMost(365)
+            12 -> (n * 30).coerceAtMost(365)
+            else -> null
         }
     }
 
@@ -1656,6 +2757,18 @@ object PrescriptionParser {
             }
         }
 
+        // Indian multiplicative shorthand (1x1, 1x2, 1x3, 1x4)
+        val multMatch = multiplicativeDoseRegex.find(lower)
+        if (multMatch != null) {
+            val timesPerDay = multMatch.groupValues[1].toIntOrNull() ?: 1
+            return when (timesPerDay) {
+                1 -> ScheduleResult(listOf(slots.morning()), "Once daily (1x1)")
+                2 -> ScheduleResult(listOf(slots.morning(), slots.evening()), "Twice daily (1x2)")
+                3 -> ScheduleResult(listOf(slots.morning(), slots.afternoon(), slots.evening()), "3 times daily (1x3)")
+                else -> ScheduleResult(listOf(slots.morning(), slots.afternoon(), slots.evening(), slots.bedtime()), "4 times daily (1x4)")
+            }
+        }
+
         // Every N hours (Q6H, Q8H, Q12H, every 8 hours)
         val everyHourMatch = everyHoursRegex.find(lower)
         if (everyHourMatch != null) {
@@ -1768,15 +2881,21 @@ object PrescriptionParser {
         working = formPrefixRegex.replace(working, "").trim()
         working = numberedItemRegex.replace(working, "").trim()
 
-        // Strip trailing dosage (or bare Indian strength token)
+        // Strip trailing dosage (combo or single or bare Indian strength token)
         if (primaryDosage.isNotBlank()) {
             val idx = working.indexOf(primaryDosage, ignoreCase = true)
             if (idx > 1) {
                 working = working.substring(0, idx)
-            } else if (!bareStrengthToken.isNullOrBlank()) {
-                val bareIdx = Regex("""\b${Regex.escape(bareStrengthToken)}\b""").find(working)?.range?.first
-                if (bareIdx != null && bareIdx > 1) {
-                    working = working.substring(0, bareIdx)
+            } else {
+                val firstDosageIdx = comboDosageRegex.find(working)?.range?.first
+                    ?: dosageRegex.find(working)?.range?.first
+                if (firstDosageIdx != null && firstDosageIdx > 1) {
+                    working = working.substring(0, firstDosageIdx)
+                } else if (!bareStrengthToken.isNullOrBlank()) {
+                    val bareIdx = Regex("""\b${Regex.escape(bareStrengthToken)}\b""").find(working)?.range?.first
+                    if (bareIdx != null && bareIdx > 1) {
+                        working = working.substring(0, bareIdx)
+                    }
                 }
             }
         }
@@ -1790,8 +2909,10 @@ object PrescriptionParser {
             everyHoursRegex,
             intervalAlternateRegex,
             intervalWeeklyRegex,
+            explicitClockRegex,
+            Regex("""\s*[—–]\s*"""),
             Regex(
-                """\b(od|o\.d\.?|qd|bd|b\.d\.?|bid|b\.i\.d\.?|tds|t\.d\.s\.?|tid|t\.i\.d\.?|qid|hs|qhs|prn|sos|e\s*/\s*a|l\s*/\s*a|b\s*/\s*f|a\s*/\s*f|e\s*/\s*s|before\s*food|after\s*food|with\s*food|empty\s*stomach|once\s*daily|twice\s*daily|night|morning|evening|take\s+\d|sig:)\b""",
+                """\b(od|o\.d\.?|qd|bd|b\.d\.?|bid|b\.i\.d\.?|tds|t\.d\.s\.?|tid|t\.i\.d\.?|qid|hs|qhs|prn|sos|e\s*/\s*a|l\s*/\s*a|b\s*/\s*f|a\s*/\s*f|e\s*/\s*s|before\s*food|after\s*food|with\s*food|empty\s*stomach|once\s*daily|twice\s*daily|daily|night|morning|evening|apply\b|take\s+\d|sig:|at\s+\d|on\s+(?:face|back|scalp|chest|neck|affected|both\s*eyes|left\s*eye|right\s*eye))\b""",
                 RegexOption.IGNORE_CASE
             )
         )
@@ -1802,9 +2923,8 @@ object PrescriptionParser {
             }
         }
 
-        // Remove trailing form words if duplicated at end (e.g. "Propysalic Lotion" -> keep clean or strip redundant)
         return working
-            .trim(' ', '-', '–', '—', ':', ',', '.', ';', '(', ')')
+            .trim(' ', '-', '–', '—', ':', ',', '.', ';', '(', ')', '+')
             .replace(Regex("\\s+"), " ")
             .split(" ")
             .filter { it.isNotBlank() }
